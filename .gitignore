@@ -1,0 +1,32 @@
+# Gradle
+.gradle/
+build/
+!**/src/**
+!**/test/**
+
+# Android Studio
+.idea/
+*.iml
+*.iws
+*.ipr
+.DS_Store
+
+# Node
+node_modules/
+firefox-extension/node_modules/
+
+# Local config (contains secrets or local paths)
+local.properties
+.env
+.env.local
+
+# macOS
+.DS_Store
+
+# Test reports
+**/reports/
+**/outputs/
+
+# Logs
+*.log
+logs/
