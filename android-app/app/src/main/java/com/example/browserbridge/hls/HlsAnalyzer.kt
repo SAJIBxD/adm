@@ -41,6 +41,27 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
     }
 
     /**
+     * Synchronously analyzes an HLS manifest from raw content (for testing).
+     */
+    fun analyze(url: String, content: String): HlsAnalysisResult {
+        return try {
+            parseManifest(url, content, "")
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "Failed to parse manifest content: ${e.message}")
+            HlsAnalysisResult(
+                url = url,
+                isMasterPlaylist = false,
+                contentType = "",
+                segmentUrls = listOf(),
+                variants = listOf(),
+                audioTracks = listOf(),
+                subtitleTracks = listOf(),
+                durationSeconds = null
+            )
+        }
+    }
+
+    /**
      * Synchronously analyzes an HLS manifest.
      */
     fun analyze(url: String, headers: Map<String, String> = emptyMap()): HlsAnalysisResult {
@@ -230,14 +251,13 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
         try {
             val base = URL(baseUrl)
             val path = if (trimmed.startsWith("/")) trimmed else "${base.path}/$trimmed"
-            return "${base.protocol}://${base.host}${base.portAsString}$path"
+            val portStr = if (base.port == -1 || base.port == 80 || base.port == 443) "" else ":${base.port}"
+            return "${base.protocol}://${base.host}$portStr$path"
         } catch (e: Exception) {
             android.util.Log.w(TAG, "Failed to resolve URL: $trimmed against $baseUrl")
             return trimmed
         }
     }
-
-    private fun String.portAsString: String = if (port == -1 || port == 80 || port == 443) "" else ":$port"
 
     private fun parseAttribute(tag: String, attr: String): String? {
         val pattern = Regex("""$attr="([^"]+)"|${attr}=([0-9.]+)""")
