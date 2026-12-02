@@ -1,0 +1,19 @@
+#EXTM3U
+#EXT-X-VERSION:6
+#EXT-X-TARGETDURATION:10
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="default-audio",NAME="English",LANGUAGE="en",URI="audio-en.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="default-audio",NAME="Spanish",LANGUAGE="es",URI="audio-es.m3u8"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="default-audio",NAME="French (description)",LANGUAGE="fr",CHARACTERISTICS="public.accessi descr"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",FORCED=false,URI="subs-en.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English (forced)",LANGUAGE="en",FORCED=true,URI="subs-en-forced.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Spanish",LANGUAGE="es",URI="subs-es.m3u8"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="French",LANGUAGE="fr",URI="subs-fr.m3u8"
+#EXT-X-MEDIA:TYPE=CLOSEDCAPTIONS,GROUP-ID="cc",NAME="CAPTIONS",LANGUAGE="en",INSTREAMID="CC1"
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,AVERAGE-BANDWIDTH=4200000,RESOLUTION=1920x1080,CODECS="avc1.640028,mp4a.40.2",VIDEO-RANGE="SDR",AUDIO="default-audio",SUBTITLES="subs"
+https://storage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny_1080p.mp4
+#EXT-X-STREAM-INF:BANDWIDTH=2500000,AVERAGE-BANDWIDTH=2100000,RESOLUTION=1280x720,CODECS="avc1.4d401f,mp4a.40.2",VIDEO-RANGE="SDR",AUDIO="default-audio",SUBTITLES="subs"
+https://storage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny_720p.mp4
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,AVERAGE-BANDWIDTH=1000000,RESOLUTION=854x480,CODECS="avc1.4d401e,mp4a.40.2",VIDEO-RANGE="SDR",AUDIO="default-audio",SUBTITLES="subs"
+https://storage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny_480p.mp4
+#EXT-X-STREAM-INF:BANDWIDTH=600000,AVERAGE-BANDWIDTH=500000,RESOLUTION=640x360,CODECS="avc1.4d401b,mp4a.40.2",VIDEO-RANGE="SDR",AUDIO="default-audio",SUBTITLES="subs"
+https://storage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny_360p.mp4

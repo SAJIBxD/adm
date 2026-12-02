@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Chip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -30,6 +31,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -39,6 +44,126 @@ class MainActivity : ComponentActivity() {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     BridgeApp()
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun DetectedStreamsSection() {
+    val detectedStreams = remember { DetectedStreamStore }
+    val streams by detectedStreams.streams.collectAsState()
+
+    if (streams.isEmpty()) return
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Detected HLS Streams (${streams.size})",
+                style = MaterialTheme.typography.titleSmall
+            )
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(streams) { stream ->
+                    DetectedStreamCard(stream = stream)
+                }
+            }
+        }
+    }
+}
+
+data class DetectedStream(
+    val id: String,
+    val url: String,
+    val pageUrl: String,
+    val detectedAt: Long,
+    val variants: List<HlsVariant> = emptyList(),
+    val audioTracks: List<HlsAudioTrack> = emptyList(),
+    val subtitleTracks: List<HlsSubtitleTrack> = emptyList(),
+    val status: String = "analyzing"
+)
+
+object DetectedStreamStore {
+    private val _streams = ConcurrentLinkedQueue<DetectedStream>()
+    private val _streamsState = mutableStateOf<List<DetectedStream>>(emptyList())
+
+    // Expose as StateFlow for Compose
+    val streams: List<DetectedStream> = _streamsState.value
+
+    fun addOrUpdate(stream: DetectedStream) {
+        _streams.add(stream)
+        _streamsState.value = _streams.toList()
+    }
+
+    fun clearOld(maxAgeMs: Long = 5 * 60 * 1000L) {
+        val now = System.currentTimeMillis()
+        val recent = _streams.filter { now - it.detectedAt < maxAgeMs }
+        _streams.clear()
+        recent.forEach { _streams.add(it) }
+        _streamsState.value = recent
+    }
+}
+
+@Composable
+fun DetectedStreamCard(stream: DetectedStream) {
+    val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(stream.detectedAt))
+    val baseName = stream.url.substringAfterLast('/').takeIf { it.isNotEmpty() } ?: stream.url
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        elevation = 1.dp,
+        colors = CardDefaults.colors(
+            defaultColor = MaterialTheme.colorScheme.surface,
+            pressedElevationColor = MaterialTheme.colorScheme.surface
+        )
+    ) {
+        Column(
+            modifier = Modifier.padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalAlignment = Alignment.Start
+        ) {
+            Text(
+                text = baseName,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = androidx.compose.ui.unit.LineOverflow.Ellipsis
+            )
+            Row(
+                modifier = Modifier.padding(top = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Time: $timeStr | Status: ${stream.status}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (stream.status == "analyzed" && stream.variants.isNotEmpty()) {
+                    val resolutions = stream.variants.mapNotNull { v.resolution }
+                        .map { r -> "${r.width}x${r.height}" }
+                        .distinct()
+                    if (resolutions.isNotEmpty()) {
+                        Chip(
+                            label = Text(text = "Res: ${resolutions.joinToString(", ")}"),
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+            if (stream.audioTracks.isNotEmpty()) {
+                Text(
+                    text = "Audio: ${stream.audioTracks.joinToString { "${it.language ?: it.name ?: "?"}" } }",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (stream.subtitleTracks.isNotEmpty()) {
+                Text(
+                    text = "Subs: ${stream.subtitleTracks.joinToString { "${it.language ?: it.name ?: "?"}" } }",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -121,6 +246,8 @@ fun BridgeApp() {
                         "Test: GET http://127.0.0.1:8765/health",
                     style = MaterialTheme.typography.labelSmall
                 )
+                Spacer(modifier = Modifier.height(16.dp))
+                DetectedStreamsSection()
             }
         }
     }
