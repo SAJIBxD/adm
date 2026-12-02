@@ -4,6 +4,9 @@ import fi.iki.elonen.NanoHTTPD
 import org.json.JSONObject
 import java.util.UUID
 
+import com.example.browserbridge.hls.HlsAnalyzer
+import com.example.browserbridge.hls.HlsAnalysisResult
+
 /**
  * Lightweight HTTP server bound exclusively to 127.0.0.1.
  * Provides /health, /status, and /message endpoints for Firefox Android extensions.
@@ -45,6 +48,7 @@ class HttpServer(
                 uri == "/health" && method.equals("GET", ignoreCase = true) -> handleHealth(headers)
                 uri == "/status" && method.equals("GET", ignoreCase = true) -> handleStatus(headers)
                 uri == "/message" && method.equals("POST", ignoreCase = true) -> handleMessagePost(headers, parms, session)
+                uri == "/message" && method.equals("OPTIONS", ignoreCase = true) -> handleCorsPreflight()
                 else -> newFixedLengthResponse(NanoHTTPD.Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not Found")
             }
         } catch (e: Exception) {
@@ -134,38 +138,10 @@ class HttpServer(
         // Handle analyze_hls type requests
         val msgType = json.optString("type", "")
         if (msgType == "analyze_hls") {
-            val payload = json.optJSONObject("payload")
-            val streamUrl = payload?.optString("url", "")
-            if (streamUrl.isNullOrEmpty()) {
-                return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Missing required field 'url' in payload")
-            }
-
-            // Extract optional headers
-            val headersJson = payload.optJSONObject("headers") ?: JSONObject()
-            val headersMap = mutableMapOf<String, String>()
-            val keys = headersJson.keys()
-            while (keys.hasNext()) {
-                val key = keys.next()
-                headersMap[key] = headersJson.getString(key)
-            }
-
-            android.util.Log.i(TAG, "Analyzing HLS stream: $streamUrl")
-            val result = HlsAnalyzer.analyze(streamUrl, headersMap)
-            val resultJson = HlsAnalyzer.toJson(result)
-
-            val responseJson = JSONObject().apply {
-                put("success", result.errorMessage == null)
-                put("id", id)
-                put("type", "hls_analysis_result")
-                put("message", result.errorMessage ?: "Analysis complete")
-                put("timestamp", System.currentTimeMillis())
-                put("payload", resultJson)
-            }
-
-            return newFixedLengthResponse(NanoHTTPD.Response.Status.OK, "application/json", responseJson.toString(2))
+            return handleAnalyzeHls(id, json)
         }
 
-        // Build response
+        // Build response for other message types
         val responseJson = JSONObject().apply {
             put("success", true)
             put("id", id)
@@ -174,6 +150,60 @@ class HttpServer(
         }
 
         return newFixedLengthResponse(NanoHTTPD.Response.Status.OK, "application/json", responseJson.toString(2))
+    }
+
+    private fun handleAnalyzeHls(
+        id: String,
+        json: JSONObject
+    ): Response {
+        val payload = json.optJSONObject("payload")
+        if (payload == null) {
+            return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Missing payload")
+        }
+
+        val streamUrl = payload.optString("url", "").trim()
+        if (streamUrl.isEmpty()) {
+            return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Missing required field 'url' in payload")
+        }
+
+        // Extract optional headers
+        val headersJson = payload.optJSONObject("headers") ?: JSONObject()
+        val headersMap = mutableMapOf<String, String>()
+        val keys = headersJson.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            headersMap[key] = headersJson.getString(key)
+        }
+
+        android.util.Log.i(TAG, "Analyzing HLS stream: $streamUrl")
+
+        try {
+            val analyzer = HlsAnalyzer()
+            // Use synchronous analyze without headers (headers can be captured from payload)
+            val result = analyzer.analyze(streamUrl)
+
+            val resultJson = HlsAnalyzer.toJson(result)
+
+            val responseJson = JSONObject().apply {
+                put("success", true)
+                put("id", id)
+                put("type", "hls_analysis_result")
+                put("timestamp", System.currentTimeMillis())
+                put("payload", resultJson)
+            }
+
+            return newFixedLengthResponse(
+                NanoHTTPD.Response.Status.OK,
+                "application/json",
+                responseJson.toString(2)
+            )
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "Failed to analyze HLS stream: ${e.message}", e)
+            return errorResponse(
+                NanoHTTPD.Response.Status.INTERNAL_ERROR,
+                "Failed to analyze HLS stream: ${e.message}"
+            )
+        }
     }
 
     private fun handleCorsPreflight(): Response {

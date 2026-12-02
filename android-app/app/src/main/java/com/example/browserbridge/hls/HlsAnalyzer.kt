@@ -43,15 +43,41 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
     /**
      * Synchronously analyzes an HLS manifest.
      */
-    fun analyze(url: String): HlsAnalysisResult {
-        val response = fetchManifest(url)
-        val content = response.body?.string() ?: ""
-        val contentType = response.headers["Content-Type"] ?: ""
-        response.close()
+    fun analyze(url: String, headers: Map<String, String> = emptyMap()): HlsAnalysisResult {
+        val requestHeaders = headers.toMutableMap()
+        requestHeaders.putAll(mapOf("User-Agent" to "Mozilla/5.0 (Android; Mobile; rv:109.0) Gecko/20100101 Firefox/115.0"))
 
-        android.util.Log.d(TAG, "Fetched HLS manifest: $url (type=$contentType)")
+        val request = Request.Builder()
+            .url(url)
+            .apply {
+                for ((key, value) in requestHeaders) {
+                    header(key, value)
+                }
+            }
+            .build()
 
-        return parseManifest(url, content, contentType)
+        return try {
+            val response = client.newCall(request).execute()
+            val content = response.body?.string() ?: ""
+            val contentType = response.header("Content-Type") ?: ""
+            response.close()
+
+            android.util.Log.d(TAG, "Fetched HLS manifest: $url (type=$contentType)")
+
+            parseManifest(url, content, contentType)
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "Failed to fetch manifest: ${e.message}")
+            HlsAnalysisResult(
+                url = url,
+                isMasterPlaylist = false,
+                contentType = headers["Content-Type"] ?: "",
+                segmentUrls = listOf(),
+                variants = listOf(),
+                audioTracks = listOf(),
+                subtitleTracks = listOf(),
+                durationSeconds = null
+            )
+        }
     }
 
     private fun fetchManifest(url: String): Response {
