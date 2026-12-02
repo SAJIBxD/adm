@@ -61,7 +61,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun DetectedStreamsSection() {
     val detectedStreams = remember { DetectedStreamStore }
-    val streams: List<DetectedStream> by detectedStreams.streams
+    val state = detectedStreams.streams
+    val streams: List<DetectedStream> = state.value
 
     if (streams.isEmpty()) return
 
@@ -98,7 +99,7 @@ object DetectedStreamStore {
     private val _streams = ConcurrentLinkedQueue<DetectedStream>()
     private val _state = MutableStateFlow<List<DetectedStream>>(emptyList())
 
-    val streams: StateFlow<List<DetectedStream>> = _state.asStateFlow()
+    val streams: StateFlow<List<DetectedStream>> = _state
 
     fun addOrUpdate(stream: DetectedStream) {
         _streams.add(stream)
@@ -121,11 +122,7 @@ fun DetectedStreamCard(stream: DetectedStream) {
 
     Card(
         modifier = Modifier.fillMaxWidth(),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-        colors = CardDefaults.colors(
-            defaultContainerColor = MaterialTheme.colorScheme.surface,
-            pressedContainerColor = MaterialTheme.colorScheme.surface
-        )
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Column(
             modifier = Modifier.padding(8.dp),
@@ -150,14 +147,12 @@ fun DetectedStreamCard(stream: DetectedStream) {
                 )
                 if (stream.status == "analyzed" && stream.variants.isNotEmpty()) {
                     val resolutions = stream.variants.mapNotNull { it.resolution }
-                        .map { r -> "${r.width}x${r.height}" }
                         .distinct()
                     if (resolutions.isNotEmpty()) {
                         Text(
                             text = "Res: ${resolutions.joinToString(", ")}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            textAlign = TextAlign.End
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }

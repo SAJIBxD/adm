@@ -227,7 +227,7 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
             // Collect segment URLs (non-comment, non-empty lines)
             if (!line.startsWith("#") && line.isNotEmpty()) {
                 val segmentUrl = resolveUrl(baseUrl, line)
-                segments.add(segmentUrl)
+                if (segmentUrl != null) segments.add(segmentUrl)
             }
 
             i++
