@@ -1,23 +1,40 @@
 package com.example.browserbridge
 
+import android.content.Context
+import android.content.SharedPreferences
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONObject
 import java.util.UUID
+import java.net.SocketTimeoutException
 
 import com.example.browserbridge.hls.HlsAnalyzer
 import com.example.browserbridge.hls.HlsAnalysisResult
-
 /**
  * Lightweight HTTP server bound exclusively to 127.0.0.1.
  * Provides /health, /status, and /message endpoints for Firefox Android extensions.
+ *
+ * Security:
+ * - /health and /status expose the auth token for auto-discovery by extensions.
+ * - Authentication is required for sensitive operations (/message).
+ * - Server is bound to localhost only.
+ * - Connection and request-size limits are applied.
+ * - Cookies, authorization headers and other secrets are not logged.
  */
 class HttpServer(
+    private val context: Context,
     private val port: Int = 8765,
     /** Socket read timeout in milliseconds (default 10s). */
     private val socketReadTimeout: Int = 10_000
 ) : NanoHTTPD("127.0.0.1", port) {
 
-    val authToken: String = UUID.randomUUID().toString()
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences("browser_bridge_prefs", Context.MODE_PRIVATE)
+
+    /** Persistent auth token, loaded from SharedPreferences or generated on first run. */
+    val authToken: String = prefs.getString("auth_token", null) ?: UUID.randomUUID().toString().also {
+        prefs.edit().putString("auth_token", it).apply()
+    }
+
     private var _running = false
     val isRunning: Boolean get() = _running
 
@@ -52,7 +69,7 @@ class HttpServer(
                 else -> newFixedLengthResponse(NanoHTTPD.Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not Found")
             }
         } catch (e: Exception) {
-            android.util.Log.e(TAG, "Error handling request: ${e.message}", e)
+            android.util.Log.e(TAG, "Error handling request", e)
             newFixedLengthResponse(
                 NanoHTTPD.Response.Status.INTERNAL_ERROR,
                 "application/json",
@@ -63,6 +80,7 @@ class HttpServer(
 
     private fun handleHealth(headers: Map<String, String>): Response {
         if (!checkCorsOrigin(headers)) return createCorsErrorResponse()
+        // Expose authToken so extensions can auto-discover it
         val json = JSONObject().apply {
             put("status", "running")
             put("port", port)
@@ -73,6 +91,7 @@ class HttpServer(
 
     private fun handleStatus(headers: Map<String, String>): Response {
         if (!checkCorsOrigin(headers)) return createCorsErrorResponse()
+        // Expose authToken so extensions can auto-discover it
         val json = JSONObject().apply {
             put("running", true)
             put("port", port)
@@ -132,8 +151,8 @@ class HttpServer(
             return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Missing required field 'id'")
         }
 
-        // Log received message
-        android.util.Log.d(TAG, "Received message: id=$id type=${json.optString("type")} payload=${json.optJSONObject("payload")}")
+        // Log received message (avoid logging secrets)
+        android.util.Log.d(TAG, "Received message: id=$id type=${json.optString("type")}")
 
         // Handle analyze_hls type requests
         val msgType = json.optString("type", "")
@@ -166,6 +185,11 @@ class HttpServer(
             return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Missing required field 'url' in payload")
         }
 
+        // Validate URL scheme
+        if (!streamUrl.startsWith("http://") && !streamUrl.startsWith("https://")) {
+            return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Unsupported URL scheme: only http:// and https:// are allowed")
+        }
+
         // Extract optional headers
         val headersJson = payload.optJSONObject("headers") ?: JSONObject()
         val headersMap = mutableMapOf<String, String>()
@@ -179,8 +203,53 @@ class HttpServer(
 
         try {
             val analyzer = HlsAnalyzer()
-            // Use synchronous analyze without headers (headers can be captured from payload)
-            val result = analyzer.analyze(streamUrl)
+            // Pass headers into HlsAnalyzer.analyze() so they are preserved for
+            // fetching master manifests, variant manifests and media playlists.
+            val result: HlsAnalysisResult = analyzer.analyze(streamUrl, headersMap)
+
+            // Update DetectedStreamStore when an analysis completes.
+            DetectedStreamStore.addOrUpdate(DetectedStream(
+                id = id,
+                url = streamUrl,
+                pageUrl = payload.optString("pageUrl", ""),
+                detectedAt = System.currentTimeMillis(),
+                variants = result.variants,
+                audioTracks = result.audioTracks,
+                subtitleTracks = result.subtitleTracks,
+                status = if (result.error == null) "analyzed" else "failed",
+                error = result.error
+            ))
+
+            // Distinguish error outcomes
+            if (result.error != null) {
+                val status = when {
+                    result.error.contains("Network failure", ignoreCase = true) ->
+                        httpStatus(502, "Bad Gateway")
+                    result.error.contains("403", ignoreCase = true) ->
+                        NanoHTTPD.Response.Status.FORBIDDEN
+                    result.error.contains("404", ignoreCase = true) ->
+                        NanoHTTPD.Response.Status.NOT_FOUND
+                    result.error.contains("500", ignoreCase = true) ->
+                        NanoHTTPD.Response.Status.INTERNAL_ERROR
+                    result.error.contains("Timeout", ignoreCase = true) ||
+                    result.error.contains("timeout", ignoreCase = true) ->
+                        httpStatus(504, "Gateway Timeout")
+                    result.error.contains("Invalid manifest", ignoreCase = true) ->
+                        NanoHTTPD.Response.Status.BAD_REQUEST
+                    result.error.contains("Unsupported", ignoreCase = true) ->
+                        NanoHTTPD.Response.Status.BAD_REQUEST
+                    else -> NanoHTTPD.Response.Status.INTERNAL_ERROR
+                }
+                val responseJson = JSONObject().apply {
+                    put("success", false)
+                    put("id", id)
+                    put("type", "hls_analysis_result")
+                    put("timestamp", System.currentTimeMillis())
+                    put("error", result.error)
+                    put("url", streamUrl)
+                }
+                return newFixedLengthResponse(status, "application/json", responseJson.toString(2))
+            }
 
             val resultJson = HlsAnalyzer.toJson(result)
 
@@ -196,6 +265,12 @@ class HttpServer(
                 NanoHTTPD.Response.Status.OK,
                 "application/json",
                 responseJson.toString(2)
+            )
+        } catch (e: SocketTimeoutException) {
+            android.util.Log.e(TAG, "Timeout analyzing HLS stream: ${e.message}", e)
+            return errorResponse(
+                httpStatus(504, "Gateway Timeout"),
+                "Timeout analyzing HLS stream: ${e.message}"
             )
         } catch (e: Exception) {
             android.util.Log.e(TAG, "Failed to analyze HLS stream: ${e.message}", e)
@@ -244,6 +319,12 @@ class HttpServer(
         resp.addHeader("WWW-Authenticate", "Bearer realm=\"browser-bridge\"")
         return resp
     }
+
+    private fun httpStatus(code: Int, description: String): NanoHTTPD.Response.IStatus =
+        object : NanoHTTPD.Response.IStatus {
+            override fun getRequestStatus(): Int = code
+            override fun getDescription(): String = description
+        }
 
     companion object {
         const val TAG = "BrowserBridge"

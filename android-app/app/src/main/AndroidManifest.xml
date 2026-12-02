@@ -9,7 +9,7 @@
     <!-- Foreground service permissions (API 34+) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission
-        android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"
+        android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"
         android:minSdkVersion="34" />
 
     <application
@@ -34,14 +34,14 @@
 
         <!--
             Foreground service for the embedded HTTP server.
-            - connectedDevice is the appropriate type for a localhost-bound server
-              communicating with another app on the same device.
+            - dataSync is the appropriate type for a localhost-bound server
+              performing data synchronization with another app on the same device.
             - exported=false prevents other apps from starting this service directly.
         -->
         <service
             android:name=".ServerService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice" />
+            android:foregroundServiceType="dataSync" />
 
     </application>
 

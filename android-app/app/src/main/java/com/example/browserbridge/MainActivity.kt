@@ -16,8 +16,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -30,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.collectAsState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.Alignment
@@ -61,8 +64,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun DetectedStreamsSection() {
     val detectedStreams = remember { DetectedStreamStore }
-    val state = detectedStreams.streams
-    val streams: List<DetectedStream> = state.value
+    val streams by detectedStreams.streams.collectAsState()
 
     if (streams.isEmpty()) return
 
@@ -92,18 +94,55 @@ data class DetectedStream(
     val variants: List<HlsVariant> = emptyList(),
     val audioTracks: List<HlsAudioTrack> = emptyList(),
     val subtitleTracks: List<HlsSubtitleTrack> = emptyList(),
-    val status: String = "analyzing"
+    val status: String = "analyzing",
+    val error: String? = null
 )
 
 object DetectedStreamStore {
+    private val MAX_STREAMS = 50
     private val _streams = ConcurrentLinkedQueue<DetectedStream>()
     private val _state = MutableStateFlow<List<DetectedStream>>(emptyList())
 
     val streams: StateFlow<List<DetectedStream>> = _state
 
+    /** Add or update a stream by URL. Avoids duplicate entries. */
     fun addOrUpdate(stream: DetectedStream) {
-        _streams.add(stream)
+        val existingIndex = _streams.toList().indexOfFirst { it.url == stream.url }
+        val updated = if (existingIndex >= 0) {
+            // Update existing entry rather than appending
+            val list = _streams.toList()
+            val updatedStream = stream.copy(detectedAt = System.currentTimeMillis())
+            val newList = list.toMutableList()
+            newList[existingIndex] = updatedStream
+            _streams.clear()
+            _streams.addAll(newList)
+            updatedStream
+        } else {
+            _streams.add(stream)
+            stream
+        }
+
+        // Limit retained stream history
+        val all = _streams.toList()
+        if (all.size > MAX_STREAMS) {
+            _streams.clear()
+            _streams.addAll(all.takeLast(MAX_STREAMS))
+        }
+
         _state.value = _streams.toList()
+    }
+
+    fun updateStatus(url: String, status: String, error: String? = null) {
+        val list = _streams.toList()
+        val index = list.indexOfFirst { it.url == url }
+        if (index >= 0) {
+            val updated = list[index].copy(status = status, error = error)
+            _streams.clear()
+            list.forEachIndexed { idx, s ->
+                _streams.add(if (idx == index) updated else s)
+            }
+            _state.value = _streams.toList()
+        }
     }
 
     fun clearOld(maxAgeMs: Long = 5 * 60 * 1000L) {
@@ -157,6 +196,13 @@ fun DetectedStreamCard(stream: DetectedStream) {
                     }
                 }
             }
+            if (!stream.error.isNullOrEmpty()) {
+                Text(
+                    text = "Error: ${stream.error}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             if (stream.audioTracks.isNotEmpty()) {
                 Text(
                     text = "Audio: ${stream.audioTracks.joinToString { "${it.language ?: it.name ?: "?"}" }}",
@@ -182,10 +228,18 @@ fun BridgeApp() {
     var authToken by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("Tap Start Integration to begin") }
 
-    // Bind to ServerService so startServer() runs on the Service's main thread
+    // Bind to ServerService so we can start/stop the server through the Binder
     val connection = remember {
         object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {}
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                val binder = service as? ServerService.LocalBinder ?: return
+                val serviceInstance = binder.getService()
+                if (serviceInstance.isServerRunning()) {
+                    isRunning = true
+                    authToken = serviceInstance.getServer()?.authToken ?: ""
+                    message = "Server already running on 127.0.0.1:8765"
+                }
+            }
             override fun onServiceDisconnected(name: ComponentName?) {}
         }
     }
@@ -200,77 +254,91 @@ fun BridgeApp() {
         }
     }
 
-    Button(
-        onClick = {
-            if (isRunning) {
-                try {
-                    ServerService.server?.stop()
-                    ServerService.server = null
-                    isRunning = false
-                    authToken = ""
-                    message = "Server stopped"
-                } catch (e: Exception) {
-                    message = "Error stopping: ${e.message}"
-                }
-            } else {
-                try {
-                    val httpServer = HttpServer(8765)
-                    httpServer.start()
-                    ServerService.server = httpServer
-                    authToken = httpServer.authToken
-                    isRunning = true
-                    message = "Server running on 127.0.0.1:8765\nToken: $authToken"
-                } catch (e: Exception) {
-                    message = "Error starting: ${e.message}"
-                    e.printStackTrace()
-                }
-            }
-        },
-        modifier = Modifier.fillMaxWidth()
+    // Single root Column with vertical scroll to contain all content
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = Alignment.Start
     ) {
-        Text(if (isRunning) "Stop Integration" else "Start Integration")
-    }
-
-    Spacer(modifier = Modifier.height(12.dp))
-
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+        Button(
+            onClick = {
+                if (isRunning) {
+                    try {
+                        // Stop via service: stops the server and the service
+                        val intent = Intent(context, ServerService::class.java)
+                        intent.action = ServerService.ACTION_STOP_SERVER
+                        context.startService(intent)
+                        isRunning = false
+                        authToken = ""
+                        message = "Server stopped"
+                    } catch (e: Exception) {
+                        message = "Error stopping: ${e.message}"
+                    }
+                } else {
+                    try {
+                        // Start the foreground service (promotes to foreground, starts HTTP server inside)
+                        val intent = Intent(context, ServerService::class.java)
+                        intent.action = ServerService.ACTION_START_SERVER
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                            context.startForegroundService(intent)
+                        } else {
+                            context.startService(intent)
+                        }
+                        isRunning = true
+                        message = "Server starting on 127.0.0.1:8765"
+                        // Poll briefly for the auth token
+                        // The service connection callback will update isRunning/authToken once bound
+                    } catch (e: Exception) {
+                        message = "Error starting: ${e.message}"
+                        e.printStackTrace()
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text(text = message, style = MaterialTheme.typography.bodyMedium)
-            if (isRunning && authToken.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Auth Token:\n$authToken",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Use this token in Firefox extension popup.\n" +
-                        "Test: GET http://127.0.0.1:8765/health",
-                    style = MaterialTheme.typography.labelSmall
-                )
-                Spacer(modifier = Modifier.height(16.dp))
-                DetectedStreamsSection()
+            Text(if (isRunning) "Stop Integration" else "Start Integration")
+        }
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(text = message, style = MaterialTheme.typography.bodyMedium)
+                if (isRunning && authToken.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Auth Token:\n$authToken",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Use this token in Firefox extension popup.\n" +
+                            "Test: GET http://127.0.0.1:8765/health",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    DetectedStreamsSection()
+                }
             }
         }
-    }
 
-    Spacer(modifier = Modifier.height(16.dp))
-
-    Button(
-        onClick = {
-            if (isRunning) {
-                message += "\n→ Test /health via adb"
-            } else {
-                message += "\nStart integration first"
-            }
-        },
-        enabled = isRunning,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Text("Check /health Endpoint")
+        Button(
+            onClick = {
+                if (isRunning) {
+                    message += "\n→ Test /health via adb"
+                } else {
+                    message += "\nStart integration first"
+                }
+            },
+            enabled = isRunning,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Check /health Endpoint")
+        }
     }
 }

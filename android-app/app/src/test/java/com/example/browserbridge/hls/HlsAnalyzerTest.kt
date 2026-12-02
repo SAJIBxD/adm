@@ -2,7 +2,11 @@ package com.example.browserbridge.hls
 
 import org.junit.Before
 import org.junit.Test
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 
 class HlsAnalyzerTest {
 
@@ -13,8 +17,10 @@ class HlsAnalyzerTest {
         analyzer = HlsAnalyzer()
     }
 
+    // ── Media playlist parsing ──
+
     @Test
-    fun `parse media playlist with segments`() {
+    fun `parse media playlist with segments and aggregate duration`() {
         val content = """
             #EXTM3U
             #EXT-X-VERSION:6
@@ -31,14 +37,51 @@ class HlsAnalyzerTest {
 
         val result = analyzer.analyze("http://example.com/master.m3u8", content)
 
-        assert(result.isMasterPlaylist == false)
-        assert(result.segmentUrls.size == 3)
-        assert(result.segmentUrls[0] == "http://example.com/seg1.ts")
-        assert(result.segmentUrls[1] == "http://example.com/seg2.ts")
-        assert(result.segmentUrls[2] == "http://example.com/seg3.ts")
-        // Duration should be approx 27 (9+9+9) but we parse from EXTINF lines only
-        assert(result.durationSeconds != null)
+        assertFalse("Should be a media playlist, not master", result.isMasterPlaylist)
+        assertEquals(3, result.segmentUrls.size)
+        assertEquals("http://example.com/seg1.ts", result.segmentUrls[0])
+        assertEquals("http://example.com/seg2.ts", result.segmentUrls[1])
+        assertEquals("http://example.com/seg3.ts", result.segmentUrls[2])
+        assertNotNull("durationSeconds should not be null", result.durationSeconds)
+        assertEquals(27.0, result.durationSeconds!!, 0.001)
     }
+
+    @Test
+    fun `multiple EXTINF durations aggregate correctly`() {
+        val content = """
+            #EXTM3U
+            #EXTINF:4.5,
+            seg1.ts
+            #EXTINF:3.25,
+            seg2.ts
+            #EXTINF:8.75,
+            seg3.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/master.m3u8", content)
+
+        assertFalse(result.isMasterPlaylist)
+        assertEquals(3, result.segmentUrls.size)
+        assertNotNull("durationSeconds should not be null", result.durationSeconds)
+        assertEquals(16.5, result.durationSeconds!!, 0.001)
+    }
+
+    @Test
+    fun `media playlist without EXTINF has null duration`() {
+        val content = """
+            #EXTM3U
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/master.m3u8", content)
+
+        assertFalse(result.isMasterPlaylist)
+        assertNull(result.durationSeconds)
+        assertTrue(result.segmentUrls.isEmpty())
+    }
+
+    // ── Master playlist parsing ──
 
     @Test
     fun `parse master playlist with variants`() {
@@ -55,18 +98,42 @@ class HlsAnalyzerTest {
 
         val result = analyzer.analyze("http://example.com/master.m3u8", content)
 
-        assert(result.isMasterPlaylist == true)
-        assert(result.variants.size == 3)
-        assert(result.variants[0].bandwidth == 1280000)
-        assert(result.variants[0].resolution == "640x360")
-        assert(result.variants[0].url == "http://example.com/low/stream.m3u8")
-        assert(result.variants[1].bandwidth == 2560000)
-        assert(result.variants[1].resolution == "960x540")
-        assert(result.variants[1].url == "http://example.com/medium/stream.m3u8")
-        assert(result.variants[2].bandwidth == 5120000)
-        assert(result.variants[2].resolution == "1280x720")
-        assert(result.variants[2].url == "http://example.com/high/stream.m3u8")
+        assertTrue(result.isMasterPlaylist)
+        assertEquals(3, result.variants.size)
+        assertEquals(1280000, result.variants[0].bandwidth)
+        assertEquals("640x360", result.variants[0].resolution)
+        assertEquals("http://example.com/low/stream.m3u8", result.variants[0].url)
+        assertEquals("avc1.42e01e", result.variants[0].videoCodec)
+        assertEquals("mp4a.40.2", result.variants[0].audioCodec)
+        assertEquals(2560000, result.variants[1].bandwidth)
+        assertEquals("960x540", result.variants[1].resolution)
+        assertEquals("http://example.com/medium/stream.m3u8", result.variants[1].url)
+        assertEquals(5120000, result.variants[2].bandwidth)
+        assertEquals("1280x720", result.variants[2].resolution)
+        assertEquals("http://example.com/high/stream.m3u8", result.variants[2].url)
     }
+
+    @Test
+    fun `parse master playlist with AV1 and HEVC codecs`() {
+        val content = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=8000000,CODECS="av01.0.05M.08,mp4a.40.2"
+            av1.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,CODECS="hev1.1.6.L93.90,ac-3"
+            hevc.m3u8
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/master.m3u8", content)
+
+        assertTrue(result.isMasterPlaylist)
+        assertEquals(2, result.variants.size)
+        assertEquals("av01.0.05M.08", result.variants[0].videoCodec)
+        assertEquals("mp4a.40.2", result.variants[0].audioCodec)
+        assertEquals("hev1.1.6.L93.90", result.variants[1].videoCodec)
+        assertEquals("ac-3", result.variants[1].audioCodec)
+    }
+
+    // ── Relative URL resolution ──
 
     @Test
     fun `parse relative segment URLs`() {
@@ -84,31 +151,76 @@ class HlsAnalyzerTest {
 
         val result = analyzer.analyze("http://example.com/master.m3u8", content)
 
-        assert(result.segmentUrls.size == 2)
-        assert(result.segmentUrls[0] == "http://example.com/relative/seg1.ts")
+        assertEquals(2, result.segmentUrls.size)
+        assertEquals("http://example.com/relative/seg1.ts", result.segmentUrls[0])
         // ../seg2.ts from master dir goes up one level
-        assert(result.segmentUrls[1] == "http://example.com/seg2.ts")
+        assertEquals("http://example.com/seg2.ts", result.segmentUrls[1])
     }
+
+    @Test
+    fun `resolve parent directory relative path`() {
+        // base http://example.com/dir/master.m3u8, ../relative/path.m3u8
+        val result = analyzer.resolveUrl("http://example.com/dir/master.m3u8", "../relative/path.m3u8")
+        assertEquals("http://example.com/relative/path.m3u8", result)
+    }
+
+    @Test
+    fun `resolve current directory relative path`() {
+        val result = analyzer.resolveUrl("http://example.com/dir/master.m3u8", "./seg.ts")
+        assertEquals("http://example.com/dir/seg.ts", result)
+    }
+
+    @Test
+    fun `resolve absolute path URL`() {
+        val result = analyzer.resolveUrl("http://example.com/master.m3u8", "/absolute/seg.ts")
+        assertEquals("http://example.com/absolute/seg.ts", result)
+    }
+
+    @Test
+    fun `resolve fully qualified URL`() {
+        val result = analyzer.resolveUrl("http://example.com/master.m3u8", "http://other.com/seg.ts")
+        assertEquals("http://other.com/seg.ts", result)
+    }
+
+    @Test
+    fun `manifest URL with query parameters is handled`() {
+        val content = """
+            #EXTM3U
+            #EXTINF:5.0,
+            seg.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/manifest.m3u8?token=abc123", content)
+
+        assertFalse(result.isMasterPlaylist)
+        assertEquals(1, result.segmentUrls.size)
+        assertEquals("http://example.com/seg.ts", result.segmentUrls[0])
+    }
+
+    // ── Audio / subtitle tracks ──
 
     @Test
     fun `parse audio tracks from master`() {
         val content = """
             #EXTM3U
             #EXT-X-VERSION:6
-            #EXT-X-MEDIA:TYPE=AUDIO,NAME="English",LANGUAGE="en",CHARACTERISTICS="public.accessibility.descriptiveVideoService"
-            #EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"
+            #EXT-X-MEDIA:TYPE=AUDIO,NAME="English",LANGUAGE="en",CHARACTERISTICS="public.accessibility.descriptiveVideoService",URI="audio_en.m3u8",GROUP-ID="aac",DEFAULT=YES,AUTOSELECT=YES
+            #EXT-X-MEDIA:TYPE=AUDIO,NAME="Spanish",LANGUAGE="es",URI="audio_es.m3u8",GROUP-ID="aac"
+            #EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2",AUDIO="aac"
             low_audio.m3u8
-            #EXT-X-MEDIA:TYPE=AUDIO,NAME="Spanish",LANGUAGE="es"
-            #EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2"
+            #EXT-X-STREAM-INF:BANDWIDTH=256000,CODECS="mp4a.40.2",AUDIO="aac"
             high_audio.m3u8
         """.trimIndent()
 
         val result = analyzer.analyze("http://example.com/master.m3u8", content)
 
-        assert(result.isMasterPlaylist == true)
-        assert(result.audioTracks.size >= 1)
-        assert(result.audioTracks.any { it.name == "English" })
-        assert(result.audioTracks.any { it.language == "es" })
+        assertTrue(result.isMasterPlaylist)
+        assertTrue(result.audioTracks.size >= 2)
+        assertTrue(result.audioTracks.any { it.name == "English" })
+        assertTrue(result.audioTracks.any { it.language == "es" })
+        assertTrue(result.audioTracks.any { it.groupId == "aac" })
+        assertTrue(result.audioTracks.any { it.isDefault })
     }
 
     @Test
@@ -116,72 +228,102 @@ class HlsAnalyzerTest {
         val content = """
             #EXTM3U
             #EXT-X-VERSION:6
-            #EXT-X-MEDIA:TYPE=SUBTITLES,NAME="English Subs",LANGUAGE="en",CHARACTERISTICS="public.accessibility.caption"
-            #EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS="vtt"
-            english_subs.vtt
-            #EXT-X-MEDIA:TYPE=SUBTITLES,NAME="French Subs",LANGUAGE="fr"
-            #EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="vtt"
-            french_subs.vtt
+            #EXT-X-MEDIA:TYPE=SUBTITLES,NAME="English Subs",LANGUAGE="en",CHARACTERISTICS="public.accessibility.caption",URI="subs_en.vtt",GROUP-ID="subs"
+            #EXT-X-MEDIA:TYPE=SUBTITLES,NAME="French Subs",LANGUAGE="fr",URI="subs_fr.vtt",GROUP-ID="subs"
+            #EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS="vtt",SUBTITLES="subs"
+            english_subs.m3u8
         """.trimIndent()
 
         val result = analyzer.analyze("http://example.com/master.m3u8", content)
 
-        assert(result.isMasterPlaylist == true)
-        assert(result.subtitleTracks.size >= 1)
-        assert(result.subtitleTracks.any { it.name == "English Subs" })
-        assert(result.subtitleTracks.any { it.language == "fr" })
+        assertTrue(result.isMasterPlaylist)
+        assertTrue(result.subtitleTracks.size >= 2)
+        assertTrue(result.subtitleTracks.any { it.name == "English Subs" })
+        assertTrue(result.subtitleTracks.any { it.language == "fr" })
     }
 
     @Test
-    fun `handle malformed manifest gracefully`() {
+    fun `EXT-X-MEDIA with URI attribute is parsed`() {
+        val content = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,NAME="English",LANGUAGE="en",URI="audio_en.m3u8",GROUP-ID="audio"
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/master.m3u8", content)
+
+        assertTrue(result.isMasterPlaylist)
+        assertEquals(1, result.audioTracks.size)
+        assertEquals("http://example.com/audio_en.m3u8", result.audioTracks[0].url)
+        assertEquals("English", result.audioTracks[0].name)
+        assertEquals("en", result.audioTracks[0].language)
+        assertEquals("audio", result.audioTracks[0].groupId)
+    }
+
+    @Test
+    fun `EXT-X-MEDIA without URI attribute is handled`() {
+        // Instream audio rendition without a URI
+        val content = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,NAME="Instream",LANGUAGE="en",INSTREAM-ID="CC1"
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/master.m3u8", content)
+
+        assertTrue(result.isMasterPlaylist)
+        assertEquals(1, result.audioTracks.size)
+        assertNull(result.audioTracks[0].url)
+        assertEquals("CC1", result.audioTracks[0].instreamId)
+    }
+
+    // ── Attribute parsing ──
+
+    @Test
+    fun `parse quoted CODECS attribute containing commas`() {
+        val tag = "#EXT-X-STREAM-INF:BANDWIDTH=2560000,RESOLUTION=960x540,CODECS=\"avc1.42e01e,mp4a.40.2\""
+        val codecs = analyzer.parseAttribute(tag, "CODECS")
+        assertEquals("avc1.42e01e,mp4a.40.2", codecs)
+    }
+
+    @Test
+    fun `parse unquoted attribute`() {
+        val tag = "#EXT-X-STREAM-INF:BANDWIDTH=2560000,RESOLUTION=960x540"
+        assertEquals("2560000", analyzer.parseAttribute(tag, "BANDWIDTH"))
+        assertEquals("960x540", analyzer.parseAttribute(tag, "RESOLUTION"))
+    }
+
+    @Test
+    fun `parse missing attribute returns null`() {
+        val tag = "#EXT-X-STREAM-INF:BANDWIDTH=2560000"
+        assertNull(analyzer.parseAttribute(tag, "CODECS"))
+        assertNull(analyzer.parseAttribute(tag, "AUDIO"))
+    }
+
+    // ── Validation ──
+
+    @Test
+    fun `manifest without EXTM3U header is invalid`() {
         val content = "this is not a valid m3u8 file at all"
 
         val result = analyzer.analyze("http://example.com/bad.m3u8", content)
 
-        assert(result.isMasterPlaylist == false)
-        assert(result.segmentUrls.isEmpty())
-        assert(result.variants.isEmpty())
-        assert(result.audioTracks.isEmpty())
-        assert(result.subtitleTracks.isEmpty())
+        assertFalse(result.isMasterPlaylist)
+        assertTrue(result.segmentUrls.isEmpty())
+        assertTrue(result.variants.isEmpty())
+        assertTrue(result.audioTracks.isEmpty())
+        assertTrue(result.subtitleTracks.isEmpty())
+        assertNotNull("error should not be null", result.error)
+        assertTrue(result.error!!.contains("missing #EXTM3U"))
     }
 
     @Test
-    fun `handle empty manifest`() {
+    fun `empty manifest is invalid`() {
         val content = ""
 
         val result = analyzer.analyze("http://example.com/empty.m3u8", content)
 
-        assert(result.isMasterPlaylist == false)
-        assert(result.segmentUrls.isEmpty())
-    }
-
-    @Test
-    fun `resolve absolute URLs`() {
-        val result = analyzer.resolveUrl("http://example.com/master.m3u8", "/absolute/seg.ts")
-        assert(result == "http://example.com/absolute/seg.ts")
-    }
-
-    @Test
-    fun `resolve relative URLs`() {
-        val result = analyzer.resolveUrl("http://example.com/master/dir/master.m3u8", "seg.ts")
-        assert(result == "http://example.com/master/dir/seg.ts")
-    }
-
-    @Test
-    fun `resolve fully qualified URLs`() {
-        val result = analyzer.resolveUrl("http://example.com/master.m3u8", "http://other.com/seg.ts")
-        assert(result == "http://other.com/seg.ts")
-    }
-
-    @Test
-    fun `parse attribute from STREAM-INF`() {
-        val tag = "#EXT-X-STREAM-INF:BANDWIDTH=2560000,RESOLUTION=960x540,CODECS=\"avc1.42e01e,mp4a.40.2\""
-        val bandwidth = analyzer.parseAttribute(tag, "BANDWIDTH")
-        val resolution = analyzer.parseAttribute(tag, "RESOLUTION")
-        val codecs = analyzer.parseAttribute(tag, "CODECS")
-
-        assert(bandwidth == "2560000")
-        assert(resolution == "960x540")
-        assert(codecs == "avc1.42e01e,mp4a.40.2")
+        assertFalse(result.isMasterPlaylist)
+        assertTrue(result.segmentUrls.isEmpty())
+        assertNotNull("error should not be null", result.error)
+        assertTrue(result.error!!.contains("missing #EXTM3U"))
     }
 }

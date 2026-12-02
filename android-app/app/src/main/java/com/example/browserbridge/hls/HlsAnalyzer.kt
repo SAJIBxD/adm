@@ -1,32 +1,103 @@
 package com.example.browserbridge.hls
 
-import okhttp3.Call
-import okhttp3.Callback
+import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import org.json.JSONObject
 import java.io.IOException
-import java.net.URL
+import java.net.SocketTimeoutException
+import java.net.URI
 import java.util.concurrent.TimeUnit
 
 /**
  * Parses HLS M3U8 manifests and extracts stream information.
+ *
+ * Features:
+ * - Master playlist and media playlist parsing
+ * - EXT-X-STREAM-INF variant extraction (bandwidth, resolution, codecs, fps)
+ * - EXT-X-MEDIA audio/subtitle rendition extraction (with URI attribute)
+ * - EXTINF duration extraction and aggregation across segments
+ * - Relative URL resolution using java.net.URI.resolve()
+ * - Codec classification for AVC, HEVC, AV1, AAC, AC-3 and other common identifiers
+ * - Attribute parsing with quoted values containing commas
+ * - Empty and malformed playlist validation
  */
 class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(10, TimeUnit.SECONDS)
     .readTimeout(10, TimeUnit.SECONDS)
     .build()) {
 
+    companion object {
+        const val TAG = "HlsAnalyzer"
+
+        fun toJson(result: HlsAnalysisResult): org.json.JSONObject {
+            val json = org.json.JSONObject().apply {
+                put("url", result.url)
+                put("isMasterPlaylist", result.isMasterPlaylist)
+                put("contentType", result.contentType)
+                put("segmentUrls", result.segmentUrls.toList())
+                put("durationSeconds", result.durationSeconds ?: org.json.JSONObject.NULL)
+                put("error", result.error ?: org.json.JSONObject.NULL)
+                val variantsJson = org.json.JSONArray()
+                result.variants.forEach { v ->
+                    variantsJson.put(org.json.JSONObject().apply {
+                        put("url", v.url)
+                        put("bandwidth", v.bandwidth)
+                        put("averageBandwidth", v.averageBandwidth ?: org.json.JSONObject.NULL)
+                        put("resolution", v.resolution ?: org.json.JSONObject.NULL)
+                        put("videoCodec", v.videoCodec ?: org.json.JSONObject.NULL)
+                        put("audioCodec", v.audioCodec ?: org.json.JSONObject.NULL)
+                        put("framesPerSecond", v.framesPerSecond ?: org.json.JSONObject.NULL)
+                        put("videoRange", v.videoRange ?: org.json.JSONObject.NULL)
+                        put("audioGroup", v.audioGroup ?: org.json.JSONObject.NULL)
+                        put("subtitleGroup", v.subtitleGroup ?: org.json.JSONObject.NULL)
+                    })
+                }
+                put("variants", variantsJson)
+                val audioJson = org.json.JSONArray()
+                result.audioTracks.forEach { t ->
+                    audioJson.put(org.json.JSONObject().apply {
+                        put("url", t.url ?: org.json.JSONObject.NULL)
+                        put("name", t.name)
+                        put("language", t.language ?: org.json.JSONObject.NULL)
+                        put("characteristics", t.characteristics ?: org.json.JSONObject.NULL)
+                        put("groupId", t.groupId ?: org.json.JSONObject.NULL)
+                        put("default", t.isDefault)
+                        put("autoselect", t.isAutoselect)
+                        put("forced", t.isForced)
+                    })
+                }
+                put("audioTracks", audioJson)
+                val subsJson = org.json.JSONArray()
+                result.subtitleTracks.forEach { t ->
+                    subsJson.put(org.json.JSONObject().apply {
+                        put("url", t.url ?: org.json.JSONObject.NULL)
+                        put("name", t.name)
+                        put("language", t.language ?: org.json.JSONObject.NULL)
+                        put("characteristics", t.characteristics ?: org.json.JSONObject.NULL)
+                        put("groupId", t.groupId ?: org.json.JSONObject.NULL)
+                        put("default", t.isDefault)
+                        put("autoselect", t.isAutoselect)
+                        put("forced", t.isForced)
+                    })
+                }
+                put("subtitleTracks", subsJson)
+            }
+            return json
+        }
+    }
+
     /**
      * Analyzes an HLS manifest URL asynchronously.
      */
-    fun analyzeAsync(url: String, callback: (HlsAnalysisResult) -> Unit) {
+    fun analyzeAsync(url: String, headers: Map<String, String> = emptyMap(),
+                     callback: (HlsAnalysisResult) -> Unit) {
         Thread {
             try {
-                val result = analyze(url)
+                val result = analyze(url, headers)
                 callback(result)
             } catch (e: Exception) {
+                Log.e(TAG, "Failed to analyze HLS stream: ${e.message}", e)
                 callback(HlsAnalysisResult(
                     url = url,
                     isMasterPlaylist = false,
@@ -34,7 +105,9 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
                     segmentUrls = listOf(),
                     variants = listOf(),
                     audioTracks = listOf(),
-                    subtitleTracks = listOf()
+                    subtitleTracks = listOf(),
+                    durationSeconds = null,
+                    error = "Analysis failed: ${e.message}"
                 ))
             }
         }.start()
@@ -47,7 +120,7 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
         return try {
             parseManifest(url, content, "")
         } catch (e: Exception) {
-            android.util.Log.e(TAG, "Failed to parse manifest content: ${e.message}")
+            Log.e(TAG, "Failed to parse manifest content: ${e.message}")
             HlsAnalysisResult(
                 url = url,
                 isMasterPlaylist = false,
@@ -56,77 +129,122 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
                 variants = listOf(),
                 audioTracks = listOf(),
                 subtitleTracks = listOf(),
-                durationSeconds = null
+                durationSeconds = null,
+                error = "Parse failed: ${e.message}"
             )
         }
     }
 
     /**
-     * Synchronously analyzes an HLS manifest.
+     * Synchronously analyzes an HLS manifest by fetching it with optional headers.
+     * Supplied headers are preserved for fetching master manifests, variant manifests
+     * and media playlists.
      */
     fun analyze(url: String, headers: Map<String, String> = emptyMap()): HlsAnalysisResult {
-        val requestHeaders = headers.toMutableMap()
-        requestHeaders.putAll(mapOf("User-Agent" to "Mozilla/5.0 (Android; Mobile; rv:109.0) Gecko/20100101 Firefox/115.0"))
-
-        val request = Request.Builder()
-            .url(url)
-            .apply {
-                for ((key, value) in requestHeaders) {
-                    header(key, value)
-                }
-            }
-            .build()
-
         return try {
-            val response = client.newCall(request).execute()
+            val response = fetchManifest(url, headers)
+            if (!response.isSuccessful) {
+                val contentType = response.header("Content-Type") ?: ""
+                val message = "HTTP ${response.code}: ${response.message}"
+                response.close()
+                Log.w(TAG, "Manifest fetch failed: $url → $message")
+                return HlsAnalysisResult(
+                    url = url,
+                    isMasterPlaylist = false,
+                    contentType = contentType,
+                    error = message
+                )
+            }
             val content = response.body?.string() ?: ""
             val contentType = response.header("Content-Type") ?: ""
             response.close()
 
-            android.util.Log.d(TAG, "Fetched HLS manifest: $url (type=$contentType)")
+            Log.d(TAG, "Fetched HLS manifest: $url (type=$contentType)")
 
             parseManifest(url, content, contentType)
-        } catch (e: Exception) {
-            android.util.Log.e(TAG, "Failed to fetch manifest: ${e.message}")
+        } catch (e: SocketTimeoutException) {
+            Log.e(TAG, "Timeout fetching manifest: ${e.message}")
             HlsAnalysisResult(
                 url = url,
                 isMasterPlaylist = false,
-                contentType = headers["Content-Type"] ?: "",
+                contentType = "",
+                error = "Timeout fetching manifest: ${e.message}"
+            )
+        } catch (e: IOException) {
+            Log.e(TAG, "Network failure fetching manifest: ${e.message}")
+            HlsAnalysisResult(
+                url = url,
+                isMasterPlaylist = false,
+                contentType = "",
                 segmentUrls = listOf(),
                 variants = listOf(),
                 audioTracks = listOf(),
                 subtitleTracks = listOf(),
-                durationSeconds = null
+                durationSeconds = null,
+                error = "Network failure: ${e.message}"
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to fetch manifest: ${e.message}")
+            HlsAnalysisResult(
+                url = url,
+                isMasterPlaylist = false,
+                contentType = "",
+                segmentUrls = listOf(),
+                variants = listOf(),
+                audioTracks = listOf(),
+                subtitleTracks = listOf(),
+                durationSeconds = null,
+                error = "Fetch failed: ${e.message}"
             )
         }
     }
 
-    private fun fetchManifest(url: String): Response {
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0 (Android; Mobile; rv:109.0) Gecko/20100101 Firefox/115.0")
-            .build()
-        return client.newCall(request).execute()
+    private fun fetchManifest(url: String, headers: Map<String, String>): Response {
+        val builder = Request.Builder().url(url)
+        // Preserve caller-supplied headers; do not unconditionally override User-Agent
+        for ((key, value) in headers) {
+            builder.header(key, value)
+        }
+        // Only set a default User-Agent if none was supplied
+        if (!headers.containsKey("User-Agent") && !headers.containsKey("user-agent")) {
+            builder.header("User-Agent",
+                "Mozilla/5.0 (Android; Mobile; rv:109.0) Gecko/20100101 Firefox/115.0")
+        }
+        return client.newCall(builder.build()).execute()
     }
 
     private fun parseManifest(baseUri: String, content: String, contentType: String): HlsAnalysisResult {
-        // Convert to list to allow multiple iterations (content.lines() returns a single-use Sequence)
+        // Convert to list to allow multiple iterations
         val lines = content.lines().toList()
 
-        // Check if it's a master playlist or media playlist
-        // Master playlists have #EXT-X-STREAM-INF or #EXT-X-MEDIA tags
-        // Media playlists have #EXTINF lines with durations
-        val hasStreamInf = lines.any { it.trim().startsWith("#EXT-X-STREAM-INF") }
-        val hasMediaTag = lines.any { it.trim().startsWith("#EXT-X-MEDIA") }
+        // Validate: must start with #EXTM3U (allowing leading whitespace/BOM)
+        val hasExtM3u = lines.any { it.trim().startsWith("#EXTM3U") }
+        if (!hasExtM3u) {
+            // Not a valid HLS manifest
+            return HlsAnalysisResult(
+                url = baseUri,
+                isMasterPlaylist = false,
+                contentType = contentType,
+                segmentUrls = emptyList(),
+                variants = emptyList(),
+                audioTracks = emptyList(),
+                subtitleTracks = emptyList(),
+                durationSeconds = null,
+                error = "Invalid manifest: missing #EXTM3U header"
+            )
+        }
 
-        // It's a master playlist if it has STREAM-INF or MEDIA tags
-        // Otherwise default to media playlist (handles empty/malformed gracefully)
+        // Check if it's a master playlist or media playlist.
+        // Match the full tag name ("#EXT-X-MEDIA:") so that media-playlist tags such as
+        // "#EXT-X-MEDIA-SEQUENCE:0" are not mistaken for renditions.
+        val hasStreamInf = lines.any { it.trim().startsWith("#EXT-X-STREAM-INF:") }
+        val hasMediaTag = lines.any { it.trim().startsWith("#EXT-X-MEDIA:") }
         val isMasterPlaylist = hasStreamInf || hasMediaTag
 
-        if (isMasterPlaylist) {
-            return parseMasterPlaylist(baseUri, lines, contentType)
+        return if (isMasterPlaylist) {
+            parseMasterPlaylist(baseUri, lines, contentType)
         } else {
-            return parseMediaPlaylist(baseUri, lines, contentType)
+            parseMediaPlaylist(baseUri, lines, contentType)
         }
     }
 
@@ -135,27 +253,103 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
         val audioTracks = mutableListOf<HlsAudioTrack>()
         val subtitleTracks = mutableListOf<HlsSubtitleTrack>()
 
+        // Collect standalone EXT-X-MEDIA entries first (for rendition association)
+        val mediaEntries = mutableMapOf<String, HlsAudioTrack>()
+        val subtitleEntries = mutableMapOf<String, HlsSubtitleTrack>()
+
         var i = 0
         while (i < lines.size) {
             val line = lines[i].trim()
 
-            // Parse EXT-X-STREAM-INF tag
-            if (line.startsWith("#EXT-X-STREAM-INF")) {
-                val variantUrl = resolveUrl(baseUrl, getNextNonCommentLine(lines, i + 1))
+            if (line.startsWith("#EXT-X-MEDIA:")) {
+                val type = parseAttribute(line, "TYPE")
+                val uri = parseAttribute(line, "URI")
+                val name = parseAttribute(line, "NAME") ?: "Unknown"
+                val language = parseAttribute(line, "LANGUAGE")
+                val characteristics = parseAttribute(line, "CHARACTERISTICS")
+                val groupId = parseAttribute(line, "GROUP-ID")
+                val defaultAttr = parseAttribute(line, "DEFAULT") ?: "NO"
+                val autoselect = parseAttribute(line, "AUTOSELECT") ?: "NO"
+                val forced = parseAttribute(line, "FORCED") ?: "NO"
+                val instreamId = parseAttribute(line, "INSTREAM-ID")
 
-                // Parse attributes
+                val resolvedUrl = if (uri != null) resolveUrl(baseUrl, uri) else null
+
+                when (type) {
+                    "AUDIO" -> {
+                        val track = HlsAudioTrack(
+                            url = resolvedUrl,
+                            name = name,
+                            language = language,
+                            characteristics = characteristics,
+                            intrinsic = false,
+                            groupId = groupId,
+                            isDefault = defaultAttr.equals("YES", ignoreCase = true),
+                            isAutoselect = autoselect.equals("YES", ignoreCase = true),
+                            isForced = forced.equals("YES", ignoreCase = true),
+                            instreamId = instreamId
+                        )
+                        audioTracks.add(track)
+                        if (groupId != null) {
+                            mediaEntries[groupId] = track
+                        }
+                    }
+                    "SUBTITLES" -> {
+                        val track = HlsSubtitleTrack(
+                            url = resolvedUrl,
+                            name = name,
+                            language = language,
+                            characteristics = characteristics,
+                            intrinsic = false,
+                            groupId = groupId,
+                            isDefault = defaultAttr.equals("YES", ignoreCase = true),
+                            isAutoselect = autoselect.equals("YES", ignoreCase = true),
+                            isForced = forced.equals("YES", ignoreCase = true),
+                            instreamId = instreamId
+                        )
+                        subtitleTracks.add(track)
+                        if (groupId != null) {
+                            subtitleEntries[groupId] = track
+                        }
+                    }
+                }
+            }
+
+            i++
+        }
+
+        // Second pass: parse EXT-X-STREAM-INF entries
+        i = 0
+        while (i < lines.size) {
+            val line = lines[i].trim()
+
+            if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                // Parse attributes from the tag line itself
                 val bandwidth = parseAttribute(line, "BANDWIDTH")?.toIntOrNull() ?: 0
                 val avgBandwidth = parseAttribute(line, "AVERAGE-BANDWIDTH")?.toIntOrNull()
                 val resolution = parseAttribute(line, "RESOLUTION")
-                val videoCodec = parseAttribute(line, "CODECS")?.let { codecs ->
-                    codecs.split(",").firstOrNull { c -> c.trim().startsWith("v") }
-                }
-                val audioCodec = parseAttribute(line, "CODECS")?.let { codecs ->
-                    codecs.split(",").firstOrNull { c -> c.trim().startsWith("a") }
-                }
+                val codecs = parseAttribute(line, "CODECS")
+                val videoCodec = classifyVideoCodec(codecs)
+                val audioCodec = classifyAudioCodec(codecs)
                 val fps = parseAttribute(line, "FRAME-RATE")?.toFloatOrNull()
+                val audioGroup = parseAttribute(line, "AUDIO")
+                val subtitleGroup = parseAttribute(line, "SUBTITLES")
+                val videoRange = parseAttribute(line, "VIDEO-RANGE")
+
+                // The variant URL is on the next non-comment, non-empty line
+                val variantUrl = resolveUrl(baseUrl, getNextNonCommentLine(lines, i + 1))
 
                 if (variantUrl != null) {
+                    // Associate audio and subtitle renditions by group reference
+                    var associatedAudio: List<HlsAudioTrack> = audioTracks
+                    var associatedSubtitles: List<HlsSubtitleTrack> = subtitleTracks
+                    if (audioGroup != null) {
+                        associatedAudio = audioTracks.filter { it.groupId == audioGroup }
+                    }
+                    if (subtitleGroup != null) {
+                        associatedSubtitles = subtitleTracks.filter { it.groupId == subtitleGroup }
+                    }
+
                     variants.add(HlsVariant(
                         url = variantUrl,
                         bandwidth = bandwidth,
@@ -163,44 +357,22 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
                         resolution = resolution,
                         videoCodec = videoCodec,
                         audioCodec = audioCodec,
-                        framesPerSecond = fps
+                        framesPerSecond = fps,
+                        videoRange = videoRange,
+                        audioGroup = audioGroup,
+                        subtitleGroup = subtitleGroup,
+                        associatedAudio = associatedAudio,
+                        associatedSubtitles = associatedSubtitles
                     ))
                 }
 
-                // Look for Rendition tags in this STREAM-INF block
+                // Skip past this STREAM-INF block: advance to the next tag or URL line
                 var j = i + 1
-                while (j < lines.size && !lines[j].trim().startsWith("#EXT-X-STREAM-INF") &&
-                       !lines[j].trim().isEmpty() && !lines[j].trim().startsWith("#")) {
+                while (j < lines.size && !lines[j].trim().startsWith("#")) {
                     j++
                 }
                 i = j
                 continue
-            }
-
-            // Parse standalone RENDITION tags
-            if (line.startsWith("#EXT-X-MEDIA")) {
-                val type = parseAttribute(line, "TYPE")
-                val url = resolveUrl(baseUrl, getNextNonCommentLine(lines, i + 1))
-                val name = parseAttribute(line, "NAME") ?: "Unknown"
-                val language = parseAttribute(line, "LANGUAGE")
-                val characteristics = parseAttribute(line, "CHARACTERISTICS")
-
-                when (type) {
-                    "AUDIO" -> audioTracks.add(HlsAudioTrack(
-                        url = url,
-                        name = name,
-                        language = language,
-                        characteristics = characteristics,
-                        intrinsic = true
-                    ))
-                    "SUBTITLES" -> subtitleTracks.add(HlsSubtitleTrack(
-                        url = url,
-                        name = name,
-                        language = language,
-                        characteristics = characteristics,
-                        intrinsic = true
-                    ))
-                }
             }
 
             i++
@@ -219,16 +391,19 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
 
     private fun parseMediaPlaylist(baseUrl: String, lines: List<String>, contentType: String): HlsAnalysisResult {
         val segments = mutableListOf<String>()
-        var durationSeconds: Double? = null
+        var totalDuration = 0.0
 
         var i = 0
         while (i < lines.size) {
             val line = lines[i].trim()
 
-            // Parse duration from #EXTINF
-            if (line.startsWith("#EXTINF")) {
-                val durStr = line.substringAfter(",").trim()
-                durationSeconds = durStr.toDoubleOrNull()
+            // Parse duration from #EXTINF:<duration>,<optional title>
+            if (line.startsWith("#EXTINF:")) {
+                val durationPart = line.substringAfter("#EXTINF:").substringBefore(",").trim()
+                val dur = durationPart.toDoubleOrNull()
+                if (dur != null) {
+                    totalDuration += dur
+                }
             }
 
             // Collect segment URLs (non-comment, non-empty lines)
@@ -244,37 +419,81 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
             url = baseUrl,
             isMasterPlaylist = false,
             segmentUrls = segments,
-            durationSeconds = durationSeconds,
+            durationSeconds = if (totalDuration > 0) totalDuration else null,
             contentType = contentType
         )
     }
 
+    /**
+     * Resolves a relative URL against a base URL using java.net.URI.resolve().
+     * Handles ../, ./, absolute paths, and protocol-relative URLs.
+     */
     internal fun resolveUrl(baseUrl: String, relativeUrl: String?): String? {
         if (relativeUrl == null || relativeUrl.isEmpty()) return null
         val trimmed = relativeUrl.trim()
+        if (trimmed.isEmpty()) return null
+
+        // Already absolute
         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
             return trimmed
         }
+
         try {
-            val base = URL(baseUrl)
-            val pathNoFile = base.path.replace("/${base.path.split('/').last()}", "")
-            val path = if (trimmed.startsWith("/")) trimmed else "$pathNoFile/$trimmed"
-            val portStr = if (base.port == -1 || base.port == 80 || base.port == 443) "" else ":${base.port}"
-            return "${base.protocol}://${base.host}$portStr$path"
+            val baseUri = URI(baseUrl)
+            val resolved = baseUri.resolve(trimmed)
+            val result = resolved.toString()
+            // java.net.URI.resolve() does not remove leading "../" segments that
+            // would climb above the authority (e.g. http://example.com/../a.ts
+            // stays literal). Normalize those so paths match RFC 3986 expectations.
+            return normalizeDotSegments(result)
         } catch (e: Exception) {
-            android.util.Log.w(TAG, "Failed to resolve URL: $trimmed against $baseUrl")
+            Log.w(TAG, "Failed to resolve URL: $trimmed against $baseUrl", e)
             return trimmed
         }
     }
 
+    /**
+     * Removes leading "../" / "./" segments that survived URI.resolve().
+     * Only applies to absolute http(s) URLs.
+     */
+    private fun normalizeDotSegments(url: String): String {
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return url
+        val schemeEnd = url.indexOf("://") + 3
+        val authorityEnd = url.indexOf('/', schemeEnd).let { if (it < 0) return url else it }
+        val schemeAndAuthority = url.substring(0, authorityEnd)
+        val path = url.substring(authorityEnd)
+
+        var changed = false
+        val stack = ArrayDeque<String>()
+        for (segment in path.split('/')) {
+            when (segment) {
+                ".." -> {
+                    changed = true
+                    // Never climb above the root: keep the leading empty
+                    // segment that represents the path's leading "/".
+                    if (stack.size > 1) stack.removeLast()
+                }
+                "." -> changed = true
+                else -> stack.addLast(segment)
+            }
+        }
+        if (!changed) return url
+        return schemeAndAuthority + stack.joinToString("/")
+    }
+
+    /**
+     * Parses an attribute value from a tag line.
+     * Supports quoted values containing commas (e.g. CODECS="avc1.42e01e,mp4a.40.2")
+     * and unquoted values.
+     */
     internal fun parseAttribute(tag: String, attr: String): String? {
-        // First try quoted values: ATTR="value"
-        val quotedPattern = Regex("""$attr="([^"]+)"""")
+        // Quoted value: ATTR="value" — value may contain commas
+        val quotedPattern = Regex("""$attr="([^"]*)"""")
         val quotedMatch = quotedPattern.find(tag)
         if (quotedMatch != null) {
             return quotedMatch.groupValues[1]
         }
-        // Then try unquoted values: ATTR=value (handles alphanumeric, dots, x, etc.)
+        // Unquoted value: ATTR=value — value ends at comma or end of string
         val unquotedPattern = Regex("""$attr=([^,]+)""")
         val unquotedMatch = unquotedPattern.find(tag)
         if (unquotedMatch != null) {
@@ -293,30 +512,59 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
         return null
     }
 
-    companion object {
-        const val TAG = "HlsAnalyzer"
+    // ── Codec classification ──────────────────────────────────────────────
 
-        /**
-         * Converts an HlsAnalysisResult to a JSONObject.
-         */
-        fun toJson(result: HlsAnalysisResult): JSONObject {
-            val json = JSONObject().apply {
-                put("url", result.url)
-                put("isMasterPlaylist", result.isMasterPlaylist)
-                put("contentType", result.contentType)
-                put("segmentUrls", result.segmentUrls.toList())
-                put("variants", result.variants.joinToString(",") {
-                    "url=${it.url},bandwidth=${it.bandwidth},codecs=${it.videoCodec?.takeIf { it != null } ?: ""}"
-                })
-                put("audioTracks", result.audioTracks.joinToString(",") {
-                    "url=${it.url ?: ""},name=${it.name},lang=${it.language ?: ""}"
-                })
-                put("subtitleTracks", result.subtitleTracks.joinToString(",") {
-                    "url=${it.url ?: ""},name=${it.name},lang=${it.language ?: ""}"
-                })
-                result.durationSeconds?.let { put("durationSeconds", it) }
+    private fun classifyVideoCodec(codecs: String?): String? {
+        if (codecs.isNullOrBlank()) return null
+        // CODECS="avc1.42e01e,mp4a.40.2" — split on comma but respect quotes
+        val parts = splitCodecs(codecs)
+        return parts.firstOrNull { it.startsWith("avc1", ignoreCase = true) ||
+            it.startsWith("avc3", ignoreCase = true) ||
+            it.startsWith("hev1", ignoreCase = true) ||
+            it.startsWith("hvc1", ignoreCase = true) ||
+            it.startsWith("av01", ignoreCase = true) ||
+            it.startsWith("vp9", ignoreCase = true) ||
+            it.startsWith("vp8", ignoreCase = true) ||
+            it.startsWith("dvh1", ignoreCase = true) ||
+            it.startsWith("dvhe", ignoreCase = true) }
+    }
+
+    private fun classifyAudioCodec(codecs: String?): String? {
+        if (codecs.isNullOrBlank()) return null
+        val parts = splitCodecs(codecs)
+        return parts.firstOrNull { it.startsWith("mp4a", ignoreCase = true) ||
+            it.startsWith("aacl", ignoreCase = true) ||
+            it.startsWith("ac-3", ignoreCase = true) ||
+            it.startsWith("ac3", ignoreCase = true) ||
+            it.startsWith("ec-3", ignoreCase = true) ||
+            it.startsWith("ec3", ignoreCase = true) ||
+            it.startsWith("opus", ignoreCase = true) ||
+            it.startsWith("flac", ignoreCase = true) ||
+            it.startsWith("mp3", ignoreCase = true) ||
+            it.startsWith("vorbis", ignoreCase = true) }
+    }
+
+    /**
+     * Splits a CODECS attribute value on commas, respecting quoted sections.
+     * CODECS="avc1.42e01e,mp4a.40.2" → ["avc1.42e01e", "mp4a.40.2"]
+     */
+    private fun splitCodecs(codecs: String): List<String> {
+        val result = mutableListOf<String>()
+        var current = StringBuilder()
+        var inQuotes = false
+        for (ch in codecs) {
+            when {
+                ch == '"' -> inQuotes = !inQuotes
+                ch == ',' && !inQuotes -> {
+                    result.add(current.toString().trim())
+                    current.setLength(0)
+                }
+                else -> current.append(ch)
             }
-            return json
         }
+        if (current.isNotEmpty()) {
+            result.add(current.toString().trim())
+        }
+        return result
     }
 }

@@ -3,12 +3,32 @@
 // ── Configuration ─────────────────────────────────────────────────────────────────
 const BRIDGE_URL = 'http://127.0.0.1:8765/message';
 const AUTH_KEY = 'bb_auth_token';
-const DETECTION_THROTTLE_MS = 3000; // Minimum seconds between detections of same URL
-const TIMEOUT_MS = 5000;
+const DETECTION_THROTTLE_MS = 3000;
+const REQUEST_TIMEOUT_MS = 5000;
+const MAX_PENDING_REQUESTS = 500;
+
+// Headers considered safe and useful to forward to the Android bridge.
+// Authorization, Cookie and other sensitive headers are deliberately excluded.
+const USEFUL_REQUEST_HEADERS = new Set([
+  'user-agent',
+  'referer',
+  'accept',
+  'accept-language',
+  'origin',
+]);
+
+// Valid webRequest resource types (Firefox). 'xhr'/'fetch' are not valid names.
+const HLS_RESOURCE_TYPES = [
+  'main_frame', 'sub_frame', 'xmlhttprequest', 'media', 'object',
+  'other', 'script', 'image', 'stylesheet', 'font',
+];
 
 // ── State ─────────────────────────────────────────────────────────────────────────
 let authToken = '';
-const recentlyDetected = new Set();
+/** url → timestamp of last notification */
+const recentlyDetected = new Map();
+/** requestId → filtered request headers captured in onBeforeSendHeaders */
+const pendingRequestHeaders = new Map();
 
 // ── Helpers ───────────────────────────────────────────────────────────────────────
 
@@ -27,7 +47,7 @@ function loadToken() {
 /** Send POST to Android server with auth. */
 async function postToBridge(data) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
 
   try {
     const response = await fetch(BRIDGE_URL, {
@@ -60,10 +80,7 @@ function isHlsRequest(detail) {
   const contentType = (detail.responseHeaders || [])
     .find(h => h.name.toLowerCase() === 'content-type')?.value || '';
 
-  // Detect by URL extension
   const isM3u8 = /\.m3u8(\?.*)?$/i.test(url);
-
-  // Detect by Content-Type
   const isHlsContentType = /(?:application|video)\/(x-mpegurl|vnd\.apple\.mpegurl|mpegurl)/i.test(contentType);
 
   return isM3u8 || isHlsContentType;
@@ -75,12 +92,10 @@ function detectHlsStream(detail) {
   const contentType = (detail.responseHeaders || [])
     .find(h => h.name.toLowerCase() === 'content-type')?.value || '';
 
-  // If URL ends with .m3u8, use it directly
   if (/\.m3u8(\?.*)?$/i.test(url)) {
     return { url, reason: 'URL contains .m3u8' };
   }
 
-  // If Content-Type indicates HLS, use the URL
   if (/(?:application|video)\/(?:x-mpegurl|vnd\.apple\.mpegurl|mpegurl)/i.test(contentType)) {
     return { url, reason: 'Content-Type is HLS' };
   }
@@ -88,34 +103,47 @@ function detectHlsStream(detail) {
   return null;
 }
 
-/** Filter to only keep useful headers for the request. */
-function getRequestHeaders(headers) {
-  const useful = ['User-Agent', 'Referer', 'Accept', 'Origin'];
+/** Keep only useful, non-sensitive request headers. */
+function filterRequestHeaders(headers) {
   const result = {};
-  for (const h of headers) {
+  for (const h of headers || []) {
     const lowerName = h.name.toLowerCase();
-    if (useful.some(u => u.toLowerCase() === lowerName)) {
+    if (USEFUL_REQUEST_HEADERS.has(lowerName)) {
       result[h.name] = h.value;
     }
   }
-  // Always include Referer if available
-  const referer = (headers || []).find(h => h.name.toLowerCase() === 'referer');
-  if (referer) result['Referer'] = referer.value;
   return result;
 }
 
-/** Throttle: avoid re-detecting the same stream URL within DETECTION_THROTTLE_MS. */
+/**
+ * Throttle: allow at most one detection per URL within DETECTION_THROTTLE_MS.
+ * Returns true if the URL should be reported now.
+ */
 function shouldDetect(url) {
   const now = Date.now();
-  // Clean old entries
-  for (const key of recentlyDetected.keys()) {
-    if (now - key > DETECTION_THROTTLE_MS * 1000) {
+  for (const [key, timestamp] of recentlyDetected) {
+    if (now - timestamp > DETECTION_THROTTLE_MS) {
       recentlyDetected.delete(key);
     }
   }
   if (recentlyDetected.has(url)) return false;
-  recentlyDetected.add(url);
+  recentlyDetected.set(url, now);
   return true;
+}
+
+/** Remember captured headers and bound the map's size. */
+function storeRequestHeaders(requestId, headers) {
+  if (!requestId) return;
+  pendingRequestHeaders.set(requestId, headers);
+  if (pendingRequestHeaders.size > MAX_PENDING_REQUESTS) {
+    // Map preserves insertion order; drop the oldest entries.
+    const excess = pendingRequestHeaders.size - MAX_PENDING_REQUESTS;
+    let i = 0;
+    for (const key of pendingRequestHeaders.keys()) {
+      if (i++ >= excess) break;
+      pendingRequestHeaders.delete(key);
+    }
+  }
 }
 
 /** Notify Android about a detected HLS stream. */
@@ -135,16 +163,18 @@ async function notifyAndroid(detail) {
     return;
   }
 
-  const requestHeaders = getRequestHeaders(detail.requestHeaders || []);
+  // Headers were captured earlier in onBeforeSendHeaders for this requestId.
+  const requestHeaders = pendingRequestHeaders.get(detail.requestId) || {};
+  pendingRequestHeaders.delete(detail.requestId);
 
   const message = {
     id: `hls_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     type: 'analyze_hls',
     timestamp: Date.now(),
     payload: {
-      url: url,
-      pageUrl: detail.pageUrl || '',
-      referer: requestHeaders.Referer || '',
+      url,
+      pageUrl: detail.originUrl || detail.documentUrl || '',
+      referer: requestHeaders.Referer || requestHeaders.referer || '',
       headers: requestHeaders,
       detectedBy: streamInfo.reason,
     },
@@ -161,37 +191,37 @@ async function notifyAndroid(detail) {
 
 // ── Background listeners ─────────────────────────────────────────────────────────
 
-// Listen for responses to check HLS Content-Type
+// Capture request headers (User-Agent, Referer, Accept, …) keyed by requestId.
+chrome.webRequest.onBeforeSendHeaders.addListener(
+  (detail) => {
+    if (detail.tabId < 0) return;
+    storeRequestHeaders(detail.requestId, filterRequestHeaders(detail.requestHeaders));
+  },
+  { urls: ['<all_urls>'], types: HLS_RESOURCE_TYPES },
+  ['requestHeaders']
+);
+
+// Detect from response Content-Type, correlating with the captured headers.
 chrome.webRequest.onHeadersReceived.addListener(
   (detail) => {
-    if (detail.tabId < 0) return; // Ignore background requests without tab context
+    if (detail.tabId < 0) return;
     notifyAndroid(detail);
   },
-  {
-    urls: ['<all_urls>'],
-    types: ['main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object', 'xhr', 'fetch', 'other']
-  },
+  { urls: ['<all_urls>'], types: HLS_RESOURCE_TYPES },
   ['responseHeaders']
 );
 
-// Also listen for requests matching .m3u8 in URL
-chrome.webRequest.onBeforeRequest.addListener(
-  (detail) => {
-    if (detail.tabId < 0) return;
-    const url = detail.url || '';
-    if (/\.m3u8(\?.*)?$/i.test(url)) {
-      notifyAndroid(detail);
-    }
-    // Return cancel to block the request (we want to analyze, not play)
-    // Actually: do NOT cancel — let the page load normally, we just report.
-    return {};
-  },
-  {
-    urls: ['<all_urls>'],
-    types: ['media', 'script', 'xmlhttprequest', 'fetch', 'other']
-  },
-  ['blocking']
-);
+// Rely on onHeadersReceived, which fires after onBeforeSendHeaders and therefore
+// can correlate the captured headers before analysis starts. Running detection
+// from onBeforeRequest would race that capture and the URL throttle would suppress
+// the later, header-rich response event.
+
+// Clean up captured headers when a request completes or errors out.
+function forgetRequest(detail) {
+  pendingRequestHeaders.delete(detail.requestId);
+}
+chrome.webRequest.onCompleted.addListener(forgetRequest, { urls: ['<all_urls>'] });
+chrome.webRequest.onErrorOccurred.addListener(forgetRequest, { urls: ['<all_urls>'] });
 
 // ── Init ──────────────────────────────────────────────────────────────────────────
 loadToken().then(token => {
@@ -204,13 +234,9 @@ loadToken().then(token => {
 // Watch for token changes from popup
 if (typeof chrome !== 'undefined' && chrome.storage) {
   chrome.storage.onChanged.addListener((changes, namespace) => {
-    if (changes.bb_auth_token) {
-      authToken = changes.bb_auth_token.newValue || '';
+    if (changes[AUTH_KEY]) {
+      authToken = changes[AUTH_KEY].newValue || '';
       console.log('[HLS Bridge] Auth token updated');
-    }
-    if (changes.authToken) {
-      authToken = changes.authToken.newValue || '';
-      console.log('[HLS Bridge] Auth token updated via storage');
     }
   });
 }

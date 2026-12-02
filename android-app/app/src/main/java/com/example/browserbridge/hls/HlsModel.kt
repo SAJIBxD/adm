@@ -10,7 +10,14 @@ data class HlsVariant(
     val resolution: String? = null,
     val videoCodec: String? = null,
     val audioCodec: String? = null,
-    val framesPerSecond: Float? = null
+    val framesPerSecond: Float? = null,
+    val videoRange: String? = null,
+    val audioGroup: String? = null,
+    val subtitleGroup: String? = null,
+    /** Audio renditions associated via AUDIO group reference. */
+    val associatedAudio: List<HlsAudioTrack> = emptyList(),
+    /** Subtitle renditions associated via SUBTITLES group reference. */
+    val associatedSubtitles: List<HlsSubtitleTrack> = emptyList()
 )
 
 /**
@@ -21,7 +28,13 @@ data class HlsAudioTrack(
     val name: String,
     val language: String? = null,
     val characteristics: String? = null,
-    val intrinsic: Boolean = false
+    val intrinsic: Boolean = false,
+    /** EXT-X-MEDIA GROUP-ID value, used for associating with STREAM-INF AUDIO= references. */
+    val groupId: String? = null,
+    val isDefault: Boolean = false,
+    val isAutoselect: Boolean = false,
+    val isForced: Boolean = false,
+    val instreamId: String? = null
 )
 
 /**
@@ -32,7 +45,12 @@ data class HlsSubtitleTrack(
     val name: String,
     val language: String? = null,
     val characteristics: String? = null,
-    val intrinsic: Boolean = false
+    val intrinsic: Boolean = false,
+    val groupId: String? = null,
+    val isDefault: Boolean = false,
+    val isAutoselect: Boolean = false,
+    val isForced: Boolean = false,
+    val instreamId: String? = null
 )
 
 /**
@@ -46,5 +64,7 @@ data class HlsAnalysisResult(
     val subtitleTracks: List<HlsSubtitleTrack> = emptyList(),
     val segmentUrls: List<String> = emptyList(),
     val durationSeconds: Double? = null,
-    val contentType: String = "application/vnd.apple.mpegurl"
+    val contentType: String = "application/vnd.apple.mpegurl",
+    /** Human-readable error message when analysis failed (network, parse, invalid manifest). */
+    val error: String? = null
 )

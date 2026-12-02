@@ -6,6 +6,9 @@ const MESSAGE_URL = 'http://127.0.0.1:8765/message';
 const STATUS_URL = 'http://127.0.0.1:8765/status';
 const TIMEOUT_MS = 5000;
 
+// Must match AUTH_KEY in background.js so the background script sees the token.
+const AUTH_KEY = 'bb_auth_token';
+
 // ── DOM refs ──────────────────────────────────────────────────────────────────────
 const statusIndicator = document.getElementById('statusIndicator');
 const statusText      = document.getElementById('statusText');
@@ -21,9 +24,9 @@ function getStoredToken() {
   return new Promise(resolve => {
     const storage = typeof chrome !== 'undefined' ? chrome.storage : null;
     if (storage && storage.local) {
-      storage.local.get(['authToken'], result => resolve(result.authToken || ''));
+      storage.local.get([AUTH_KEY], result => resolve(result[AUTH_KEY] || ''));
     } else {
-      resolve(localStorage.getItem('bb_auth_token') || '');
+      resolve(localStorage.getItem(AUTH_KEY) || '');
     }
   });
 }
@@ -32,9 +35,9 @@ function getStoredToken() {
 function setStoredToken(token) {
   const storage = typeof chrome !== 'undefined' ? chrome.storage : null;
   if (storage && storage.local) {
-    storage.local.set({ authToken: token });
+    storage.local.set({ [AUTH_KEY]: token });
   }
-  localStorage.setItem('bb_auth_token', token);
+  localStorage.setItem(AUTH_KEY, token);
 }
 
 /** Derive the Authorization header value for a given token. */
