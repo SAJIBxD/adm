@@ -1,0 +1,24 @@
+{
+  "manifest_version": 2,
+  "name": "Browser Bridge Test",
+  "version": "1.0",
+  "description": "POC: bidirectional communication between Firefox Android and a native app via local HTTP server.",
+  "permissions": [
+    "storage",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "browser-bridge-test@example.com",
+      "strict_min_version": "120.0"
+    },
+    "gecko_android": {
+      "strict_min_version": "120.0"
+    }
+  },
+  "browser_action": {
+    "default_popup": "popup.html",
+    "default_title": "Browser Bridge Test"
+  }
+}

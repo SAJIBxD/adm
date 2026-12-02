@@ -1,0 +1,149 @@
+/* ── Reset & base ───────────────────────────────────────────── */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --color-bg:       #f4f6f8;
+  --color-surface:  #ffffff;
+  --color-border:   #e2e8f0;
+  --color-text:     #1a202c;
+  --color-muted:    #718096;
+  --color-primary:  #3182ce;
+  --color-primary-hover: #2b6cb0;
+  --color-success:  #38a169;
+  --color-error:    #e53e3e;
+  --color-warning:  #d69e2e;
+  --radius: 8px;
+  --shadow: 0 1px 3px rgba(0,0,0,.12), 0 1px 2px rgba(0,0,0,.08);
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  font-size: 13px;
+  color: var(--color-text);
+  background: var(--color-bg);
+  min-width: 320px;
+  max-width: 380px;
+}
+
+/* ── Layout ─────────────────────────────────────────────────── */
+.container {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+h1 { font-size: 16px; font-weight: 700; }
+.subtitle { color: var(--color-muted); font-size: 11px; margin-top: -4px; }
+
+/* ── Status Row ─────────────────────────────────────────────── */
+.status-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--color-warning);
+  flex-shrink: 0;
+  transition: background .2s;
+}
+.status-dot.connected  { background: var(--color-success); }
+.status-dot.disconnected { background: var(--color-error); }
+.status-dot.loading   { background: var(--color-warning); animation: pulse 1s infinite; }
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .4; }
+}
+
+.status-text { color: var(--color-muted); font-size: 12px; }
+
+/* ── Info Box ───────────────────────────────────────────────── */
+.info-box {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  font-size: 11px;
+  color: var(--color-muted);
+}
+.info-box code {
+  font-family: "SF Mono", Menlo, monospace;
+  color: var(--color-primary);
+}
+
+/* ── Form ───────────────────────────────────────────────────── */
+.form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.form-group label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--color-muted);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+
+.form-group input {
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  font-size: 12px;
+  font-family: "SF Mono", Menlo, monospace;
+  background: var(--color-surface);
+  color: var(--color-text);
+  outline: none;
+  transition: border-color .15s;
+}
+.form-group input:focus { border-color: var(--color-primary); }
+
+/* ── Buttons ────────────────────────────────────────────────── */
+.button-row {
+  display: flex;
+  gap: 8px;
+}
+
+.btn {
+  flex: 1;
+  padding: 9px 0;
+  border: none;
+  border-radius: var(--radius);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, opacity .15s;
+}
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+
+.btn-primary   { background: var(--color-primary); color: #fff; }
+.btn-primary:hover:not(:disabled) { background: var(--color-primary-hover); }
+
+.btn-secondary { background: var(--color-success); color: #fff; }
+.btn-secondary:hover:not(:disabled) { background: #2f855a; }
+
+/* ── Response Area ──────────────────────────────────────────── */
+.response-area {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  padding: 10px;
+  font-family: "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--color-text);
+  white-space: pre-wrap;
+  word-break: break-all;
+  min-height: 60px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.response-area.error   { border-color: var(--color-error); color: var(--color-error); }
+.response-area.success { border-color: var(--color-success); color: var(--color-success); }
+.response-area.loading { color: var(--color-muted); font-style: italic; }

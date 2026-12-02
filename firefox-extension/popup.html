@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Browser Bridge</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="container">
+    <h1>Browser Bridge</h1>
+    <p class="subtitle">Firefox Android ↔ Native App</p>
+
+    <!-- Connection Status -->
+    <div class="status-row">
+      <span id="statusIndicator" class="status-dot"></span>
+      <span id="statusText" class="status-text">Checking…</span>
+    </div>
+
+    <!-- Server URL & Port (informational) -->
+    <div class="info-box">
+      <span>Target: <code>http://127.0.0.1:8765</code></span>
+    </div>
+
+    <!-- Auth Token Input -->
+    <div class="form-group">
+      <label for="authToken">Auth Token</label>
+      <input
+        type="text"
+        id="authToken"
+        placeholder="Paste token from Android app"
+        autocomplete="off"
+        spellcheck="false"
+      >
+    </div>
+
+    <!-- Buttons -->
+    <div class="button-row">
+      <button id="connectBtn" class="btn btn-primary">Connect</button>
+      <button id="testBtn" class="btn btn-secondary" disabled>Test Message</button>
+    </div>
+
+    <!-- Response Area -->
+    <div id="responseArea" class="response-area">No response yet.</div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
