@@ -110,11 +110,18 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
     }
 
     private fun parseManifest(baseUri: String, content: String, contentType: String): HlsAnalysisResult {
-        val lines = content.lines()
+        // Convert to list to allow multiple iterations (content.lines() returns a single-use Sequence)
+        val lines = content.lines().toList()
 
         // Check if it's a master playlist or media playlist
-        val isMasterPlaylist = lines.any { it.trim().startsWith("#EXT-X-STREAM-INF") } ||
-                               !lines.any { it.trim().startsWith("#EXTINF") && it.contains(",") }
+        // Master playlists have #EXT-X-STREAM-INF or #EXT-X-MEDIA tags
+        // Media playlists have #EXTINF lines with durations
+        val hasStreamInf = lines.any { it.trim().startsWith("#EXT-X-STREAM-INF") }
+        val hasMediaTag = lines.any { it.trim().startsWith("#EXT-X-MEDIA") }
+
+        // It's a master playlist if it has STREAM-INF or MEDIA tags
+        // Otherwise default to media playlist (handles empty/malformed gracefully)
+        val isMasterPlaylist = hasStreamInf || hasMediaTag
 
         if (isMasterPlaylist) {
             return parseMasterPlaylist(baseUri, lines, contentType)
@@ -242,7 +249,7 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
         )
     }
 
-    private fun resolveUrl(baseUrl: String, relativeUrl: String?): String? {
+    internal fun resolveUrl(baseUrl: String, relativeUrl: String?): String? {
         if (relativeUrl == null || relativeUrl.isEmpty()) return null
         val trimmed = relativeUrl.trim()
         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
@@ -250,7 +257,8 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
         }
         try {
             val base = URL(baseUrl)
-            val path = if (trimmed.startsWith("/")) trimmed else "${base.path}/$trimmed"
+            val pathNoFile = base.path.replace("/${base.path.split('/').last()}", "")
+            val path = if (trimmed.startsWith("/")) trimmed else "$pathNoFile/$trimmed"
             val portStr = if (base.port == -1 || base.port == 80 || base.port == 443) "" else ":${base.port}"
             return "${base.protocol}://${base.host}$portStr$path"
         } catch (e: Exception) {
@@ -259,10 +267,20 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
         }
     }
 
-    private fun parseAttribute(tag: String, attr: String): String? {
-        val pattern = Regex("""$attr="([^"]+)"|${attr}=([0-9.]+)""")
-        return pattern.find(tag)?.groupValues?.getOrNull(1) ?:
-               pattern.find(tag)?.groupValues?.getOrNull(2)
+    internal fun parseAttribute(tag: String, attr: String): String? {
+        // First try quoted values: ATTR="value"
+        val quotedPattern = Regex("""$attr="([^"]+)"""")
+        val quotedMatch = quotedPattern.find(tag)
+        if (quotedMatch != null) {
+            return quotedMatch.groupValues[1]
+        }
+        // Then try unquoted values: ATTR=value (handles alphanumeric, dots, x, etc.)
+        val unquotedPattern = Regex("""$attr=([^,]+)""")
+        val unquotedMatch = unquotedPattern.find(tag)
+        if (unquotedMatch != null) {
+            return unquotedMatch.groupValues[1].trim()
+        }
+        return null
     }
 
     private fun getNextNonCommentLine(lines: List<String>, start: Int): String? {
