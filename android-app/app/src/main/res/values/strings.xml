@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BrowserBridge</string>
+    <string name="notification_title">Browser Bridge Active</string>
+    <string name="notification_content">HTTP server running on 127.0.0.1:8765</string>
+    <string name="channel_name">Browser Bridge Service</string>
+    <string name="channel_description">Keeps the local HTTP server alive for Firefox extension communication</string>
+</resources>

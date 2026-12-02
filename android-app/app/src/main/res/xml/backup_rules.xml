@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Backup rules for Android App Data Backup API.
+  Excludes auth token from backup to avoid stale credentials.
+-->
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+    <exclude domain="sharedpref" path="auth_token.xml" />
+</full-backup-content>
