@@ -3,54 +3,45 @@
 // ── DOM refs ──────────────────────────────────────────────────────────────────────
 const statusIndicator = document.getElementById('statusIndicator');
 const statusText      = document.getElementById('statusText');
-const connectBtn      = document.getElementById('connectBtn');
-const testBtn         = document.getElementById('testBtn');
 const responseArea    = document.getElementById('responseArea');
 const integrationStatus = document.getElementById('integrationStatus');
-const streamCount     = document.getElementById('streamCount');
-const serverStatus    = document.getElementById('serverStatus');
-const detailsBox      = document.getElementById('detailsBox');
+const streamCountBadge  = document.getElementById('streamCountBadge');
+const streamList        = document.getElementById('streamList');
+const streamsSection    = document.getElementById('streamsSection');
+const refreshBtn        = document.getElementById('refreshBtn');
 
 const TIMEOUT_MS = 5000;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────────
 
-/** Helper: fetch with timeout for direct server calls. */
-async function fetchWithTimeout(url, options = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const res = await fetch(url, { ...options, signal: controller.signal, credentials: 'omit' });
-    clearTimeout(timer);
-    const text = await res.text();
+/** Send a message to the background script and return its response. */
+function sendToBackground(request, timeoutMs = TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      resolve({ ok: false, body: { message: 'Request timed out' } });
+    }, timeoutMs);
     try {
-      return { ok: res.ok, status: res.status, body: JSON.parse(text) };
-    } catch {
-      return { ok: res.ok, status: res.status, body: text };
-    }
-  } catch (err) {
-    clearTimeout(timer);
-    throw err;
-  }
-}
-
-/** Get auth token from storage. */
-function getAuthToken() {
-  return new Promise(resolve => {
-    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-      chrome.storage.local.get(['bb_auth_token'], result => resolve(result['bb_auth_token'] || ''));
-    } else {
-      resolve(localStorage.getItem('bb_auth_token') || '');
+      const reply = chrome.runtime.sendMessage(request, (response) => {
+        clearTimeout(timer);
+        if (chrome.runtime.lastError) {
+          resolve({ ok: false, body: { message: chrome.runtime.lastError.message } });
+        } else {
+          resolve(response || { ok: false, body: { message: 'No response' } });
+        }
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      resolve({ ok: false, body: { message: err.message } });
     }
   });
 }
 
 /** Find the actual server URL (localhost only — no LAN fallback). */
 async function findServerUrl() {
-  const result = await fetchWithTimeout('http://127.0.0.1:8765/health').catch(() => null);
-  if (result?.ok) {
-    console.log('[Popup] Connected via localhost');
-    return 'http://127.0.0.1:8765';
+  const result = await sendToBackground({ type: 'find_server' });
+  if (result?.ok && result.body?.url) {
+    console.log('[Popup] Server URL resolved:', result.body.url);
+    return result.body.url;
   }
   return null;
 }
@@ -61,15 +52,12 @@ function setLoading(loading) {
   statusIndicator.className = 'status-dot' + (loading ? ' loading' : '');
   statusText.textContent = loading ? 'Connecting…' : 'Checking…';
   statusText.style.color = '';
-  testBtn.disabled = loading;
 }
 
 function setConnected(serverUrl) {
   statusIndicator.className = 'status-dot connected';
   statusText.textContent = 'Connected';
   statusText.style.color = 'var(--color-success)';
-  testBtn.disabled = false;
-  detailsBox.style.display = 'block';
   showResponse(`Integration active via ${serverUrl}`, 'success');
 }
 
@@ -77,8 +65,6 @@ function setDisconnected(msg) {
   statusIndicator.className = 'status-dot disconnected';
   statusText.textContent = 'Disconnected';
   statusText.style.color = 'var(--color-error)';
-  testBtn.disabled = true;
-  detailsBox.style.display = 'none';
   showResponse(msg || 'Android app is not running or unreachable.', 'error');
 }
 
@@ -87,9 +73,99 @@ function showResponse(content, mode = '') {
   responseArea.className = 'response-area' + (mode ? ' ' + mode : '');
 }
 
+// ── Stream list rendering ─────────────────────────────────────────────────────────
+
+function fmtTime(ts) {
+  const diff = Date.now() - ts;
+  if (diff < 5000) return 'just now';
+  if (diff < 60_000) return `${Math.floor(diff / 1000)}s ago`;
+  if (diff < 3600_000) return `${Math.floor(diff / 60_000)}m ago`;
+  return new Date(ts).toLocaleTimeString();
+}
+
+function getSegmentFromUrl(url) {
+  // e.g. "…/ivxf5et89v8m_h/index-v1-a1.m3u8?t=…" → ivxf5et89v8m_h
+  const m = url.match(/\/([a-z0-9_]+)(?:\/|$)/i);
+  return m ? m[1] : '?';
+}
+
+function renderStreams(streams) {
+  streamList.innerHTML = '';
+  if (!streams || streams.length === 0) {
+    streamsSection.style.display = 'none';
+    return;
+  }
+  streamsSection.style.display = 'block';
+
+  const countEl = streamCountBadge;
+  countEl.textContent = streams.length;
+  countEl.style.display = 'inline-block';
+
+  for (const s of streams) {
+    const item = document.createElement('div');
+    item.className = 'stream-item';
+
+    const info = document.createElement('div');
+    info.className = 'stream-info';
+
+    const urlEl = document.createElement('div');
+    urlEl.className = 'stream-url';
+    urlEl.textContent = s.url;
+
+    const meta = document.createElement('div');
+    meta.className = 'stream-meta';
+    meta.innerHTML = `<span class="tag-hls">🍒 HLS</span><span>${fmtTime(s.ts)}</span>`;
+
+    info.appendChild(urlEl);
+    info.appendChild(meta);
+
+    const btn = document.createElement('button');
+    btn.className = 'stream-download-btn';
+    btn.textContent = '⬇ Download';
+    btn.addEventListener('click', () => {
+      btn.disabled = true;
+      btn.textContent = '📥 Opening…';
+      sendToBackground({ type: 'download_hls', url: s.url }).then(r => {
+        if (r.ok) {
+          btn.textContent = '✓ Done';
+          btn.style.background = '#2f855a';
+          setTimeout(() => { btn.disabled = false; btn.textContent = '⬇ Download'; btn.style.background = ''; }, 2000);
+        } else {
+          btn.textContent = '✗ Fail';
+          btn.style.background = '#e53e3e';
+          showResponse(`Download failed: ${r.error || JSON.stringify(r)}`, 'error');
+          setTimeout(() => { btn.disabled = false; btn.textContent = '⬇ Download'; btn.style.background = ''; }, 2000);
+        }
+      });
+    });
+
+    item.appendChild(info);
+    item.appendChild(btn);
+    streamList.appendChild(item);
+  }
+}
+
+/** Fetch and render detected streams from background script. */
+async function refreshStreams() {
+  const result = await sendToBackground({ type: 'get_recent_streams' });
+  if (result?.ok && result.body?.streams) {
+    renderStreams(result.body.streams);
+  } else {
+    // Fallback: no streams found — show test stream so button works
+    renderStreams([]);
+  }
+}
+
+// Periodic poll (every 3s) — streams are ephemeral (60s TTL on bg side)
+let streamPollInterval = null;
+function startStreamPolling() {
+  if (streamPollInterval) clearInterval(streamPollInterval);
+  streamPollInterval = setInterval(refreshStreams, 3000);
+}
+
 // ── Actions ───────────────────────────────────────────────────────────────────────
 
-/** Check health by calling server directly. */
+/** Check health by asking the background script to probe the server. */
 async function checkHealth() {
   setLoading(true);
   showResponse('', '');
@@ -101,11 +177,12 @@ async function checkHealth() {
   }
 
   try {
-    const result = await fetchWithTimeout(`${serverUrl}/health`);
+    const result = await sendToBackground({ type: 'health_check' });
     if (result?.ok) {
       setConnected(serverUrl);
       showIntegrationStatus(result.body);
-      await updateStreamCount(serverUrl);
+      await refreshStreams();
+      startStreamPolling();
     } else {
       setDisconnected('Health check failed');
     }
@@ -118,74 +195,7 @@ async function checkHealth() {
 /** Show integration status details. */
 function showIntegrationStatus(serverInfo) {
   if (!serverInfo) return;
-  serverStatus.textContent = serverInfo.status || 'unknown';
   integrationStatus.textContent = 'Auto-pairing';
-}
-
-/** Update stream count by calling server directly. */
-async function updateStreamCount(serverUrl) {
-  if (!serverUrl) return;
-
-  try {
-    const token = await getAuthToken();
-    const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
-
-    const result = await fetchWithTimeout(`${serverUrl}/status`, { headers }).catch(() => null);
-    if (result?.ok && result.body) {
-      const count = result.body.detectedStreams ? result.body.detectedStreams.length : 0;
-      streamCount.textContent = count;
-    } else {
-      streamCount.textContent = '0';
-    }
-  } catch (e) {
-    console.error('[Popup] Stream count error:', e);
-    streamCount.textContent = '0';
-  }
-}
-
-/** Periodically refresh the stream count. */
-let pollInterval = null;
-function startStreamCountPolling(serverUrl) {
-  if (pollInterval) clearInterval(pollInterval);
-  pollInterval = setInterval(() => {
-    if (serverUrl) updateStreamCount(serverUrl);
-  }, 3000);
-}
-
-/** Send a test message via direct POST. */
-async function sendTestMessage(serverUrl) {
-  if (!serverUrl) {
-    showResponse('No server URL available', 'error');
-    return;
-  }
-
-  showResponse('Sending test message...', 'info');
-
-  try {
-    const token = await getAuthToken();
-    const result = await fetchWithTimeout(`${serverUrl}/message`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        id: `test_${Date.now()}`,
-        type: 'test',
-        timestamp: Date.now(),
-        payload: { message: 'Test ping from extension' }
-      }),
-    });
-
-    if (result?.ok) {
-      showResponse(JSON.stringify(result.body, null, 2), 'success');
-    } else {
-      showResponse(`Error: ${result?.body?.message || 'Unknown error'}`, 'error');
-    }
-  } catch (err) {
-    console.error('[Popup] Test message error:', err);
-    showResponse(`Request failed: ${err.message}`, 'error');
-  }
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────────────
@@ -197,8 +207,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   currentServerUrl = await findServerUrl();
   if (currentServerUrl) {
     await checkHealth();
-    startStreamCountPolling(currentServerUrl);
+    startStreamPolling();
   } else {
     setDisconnected('Android app not found. Start the app and try again.');
   }
 });
+
+// Wire buttons
+if (refreshBtn) refreshBtn.addEventListener('click', refreshStreams);

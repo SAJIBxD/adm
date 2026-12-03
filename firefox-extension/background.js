@@ -8,20 +8,9 @@ const BOOTSTRAP_PATH = '/bootstrap';
 const PAIRING_PATH = '/message';
 const DETECTION_THROTTLE_MS = 3000;
 const REQUEST_TIMEOUT_MS = 5000;
-const MAX_PENDING_REQUESTS = 500;
 const MAX_RECONNECT_ATTEMPTS = 10;
 const INITIAL_RECONNECT_DELAY_MS = 2000;
 const MAX_RECONNECT_DELAY_MS = 30000;
-
-// Headers considered safe and useful to forward to the Android bridge.
-// Authorization, Cookie and other sensitive headers are deliberately excluded.
-const USEFUL_REQUEST_HEADERS = new Set([
-  'user-agent',
-  'referer',
-  'accept',
-  'accept-language',
-  'origin',
-]);
 
 // Valid webRequest resource types (Firefox). 'xhr'/'fetch' are not valid names.
 const HLS_RESOURCE_TYPES = [
@@ -34,8 +23,9 @@ let authToken = '';
 let pairingNonce = '';
 /** url → timestamp of last notification */
 const recentlyDetected = new Map();
-/** requestId → filtered request headers captured in onBeforeSendHeaders */
-const pendingRequestHeaders = new Map();
+/** Recently detected streams — shown in popup, kept for last 60s */
+const lastDetectedStreams = [];
+const STREAM_DISPLAY_TTL_MS = 60_000;
 // Track connection state
 let isConnected = false;
 let reconnectAttempts = 0;
@@ -94,32 +84,29 @@ function loadPairingNonce() {
   });
 }
 
-/** Send POST to Android server with auth. */
-async function postToBridge(data) {
+/** Send a GET request to the Android server with auth token. */
+async function getFromBridge(path) {
+  if (!authToken) return { ok: false, error: 'No auth token available' };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-
   try {
-    const response = await fetch(`${_activeBaseUrl}/message`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${authToken}`,
-      },
-      body: JSON.stringify(data),
-      signal: controller.signal,
+    const response = await fetch(`${_activeBaseUrl}${path}`, {
+      method: 'GET',
+      headers: { 'Authorization': `Bearer ${authToken}` },
       credentials: 'omit',
+      signal: controller.signal,
     });
     clearTimeout(timer);
+    if (!response.ok) return { ok: false, status: response.status };
     const text = await response.text();
     try {
-      return { ok: response.ok, status: response.status, body: JSON.parse(text) };
+      return { ok: true, status: response.status, body: JSON.parse(text) };
     } catch {
-      return { ok: response.ok, status: response.status, body: text };
+      return { ok: true, status: response.status, body: text };
     }
   } catch (err) {
     clearTimeout(timer);
-    console.error('[HLS Bridge] POST failed:', err.message);
+    console.error('[HLS Bridge] GET failed:', err.message);
     return { ok: false, error: err.message };
   }
 }
@@ -151,18 +138,6 @@ function detectHlsStream(detail) {
   return null;
 }
 
-/** Keep only useful, non-sensitive request headers. */
-function filterRequestHeaders(headers) {
-  const result = {};
-  for (const h of headers || []) {
-    const lowerName = h.name.toLowerCase();
-    if (USEFUL_REQUEST_HEADERS.has(lowerName)) {
-      result[h.name] = h.value;
-    }
-  }
-  return result;
-}
-
 /**
  * Throttle: allow at most one detection per URL within DETECTION_THROTTLE_MS.
  * Returns true if the URL should be reported now.
@@ -179,23 +154,8 @@ function shouldDetect(url) {
   return true;
 }
 
-/** Remember captured headers and bound the map's size. */
-function storeRequestHeaders(requestId, headers) {
-  if (!requestId) return;
-  pendingRequestHeaders.set(requestId, headers);
-  if (pendingRequestHeaders.size > MAX_PENDING_REQUESTS) {
-    // Map preserves insertion order; drop the oldest entries.
-    const excess = pendingRequestHeaders.size - MAX_PENDING_REQUESTS;
-    let i = 0;
-    for (const key of pendingRequestHeaders.keys()) {
-      if (i++ >= excess) break;
-      pendingRequestHeaders.delete(key);
-    }
-  }
-}
-
-/** Notify Android about a detected HLS stream. */
-async function notifyAndroid(detail) {
+/** Notify Android about a detected HLS stream — purely local tracking now; no POST needed. */
+function notifyAndroid(detail) {
   // Ignore requests directly to the Bridge server to prevent loop
   if (detail.url && (detail.url.startsWith(BRIDGE_BASE_URL) || detail.url.startsWith(_activeBaseUrl))) return;
 
@@ -209,76 +169,13 @@ async function notifyAndroid(detail) {
     return;
   }
 
-  if (!authToken) {
-    // Try to auto-discover and obtain auth token
-    await autoDiscoverAndAuth();
-    if (!authToken) {
-      console.warn('[HLS Bridge] No auth token available, skipping notification.');
-      return;
-    }
+  console.log('[HLS Bridge] Detected HLS stream:', url);
+
+  // Track in recent streams list (keep last 60s of entries for popup display)
+  lastDetectedStreams.push({ url, ts: Date.now() });
+  while (lastDetectedStreams.length > 0 && Date.now() - lastDetectedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
+    lastDetectedStreams.shift();
   }
-
-  // Headers were captured earlier in onBeforeSendHeaders for this requestId.
-  const requestHeaders = pendingRequestHeaders.get(detail.requestId) || {};
-  pendingRequestHeaders.delete(detail.requestId);
-
-  const message = {
-    id: `hls_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    type: 'analyze_hls',
-    timestamp: Date.now(),
-    payload: {
-      url,
-      pageUrl: detail.originUrl || detail.documentUrl || '',
-      referer: requestHeaders.Referer || requestHeaders.referer || '',
-      headers: requestHeaders,
-      detectedBy: streamInfo.reason,
-    },
-  };
-
-  console.log('[HLS Bridge] Detected HLS stream:', url, '→ sending to Android');
-  const result = await postToBridge(message);
-  if (result.ok) {
-    console.log('[HLS Bridge] Success:', JSON.stringify(result.body));
-    // Show browser notification for successful detection
-    showDetectionNotification(url, result.body?.status || 'analyzing');
-  } else {
-    console.warn('[HLS Bridge] Failed to notify Android:', result.error || result.status);
-    // If auth failed, try to re-authenticate
-    if (result.status === 401 || result.status === 403) {
-      console.log('[HLS Bridge] Auth failed, attempting re-authentication...');
-      await autoDiscoverAndAuth();
-      // Retry with new token
-      const retryResult = await postToBridge(message);
-      if (retryResult.ok) {
-        console.log('[HLS Bridge] Retry success after re-auth:', JSON.stringify(retryResult.body));
-        showDetectionNotification(url, retryResult.body?.status || 'analyzing');
-      } else {
-        console.warn('[HLS Bridge] Retry also failed:', retryResult.error || retryResult.status);
-      }
-    }
-  }
-}
-
-/** Show a native browser notification when an HLS stream is detected. */
-function showDetectionNotification(url, status) {
-  const filename = url.split('/').pop() || url;
-  const title = 'HLS Stream Detected';
-  // Omit icon to avoid silent failures when icon file is missing
-  const options = {
-    type: 'basic',
-    title: title,
-    message: `${filename}\nStatus: ${status}`,
-    silent: false,
-    requireInteraction: false,
-  };
-
-  chrome.notifications.create(`notif_${Date.now()}`, options, (notificationId) => {
-    if (chrome.runtime.lastError) {
-      console.warn('[HLS Bridge] Notification creation failed:', chrome.runtime.lastError.message);
-    } else {
-      console.log('[HLS Bridge] Notification shown:', notificationId);
-    }
-  });
 }
 
 /**
@@ -324,34 +221,70 @@ async function autoDiscoverAndAuth() {
     }
   }
 
-  // Step 3: Send pairing request to Android
-  const pairResponse = await fetch(`${_activeBaseUrl}/pair`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ clientNonce: pairingNonce }),
-    credentials: 'omit',
-  });
-
-  if (!pairResponse.ok) {
-    console.warn('[HLS Bridge] Pairing failed, status:', pairResponse.status);
-    isConnected = false;
-    return false;
+  // Step 3: Tell Android about the pending pair request (triggers notification)
+  try {
+    const initResponse = await fetch(`${_activeBaseUrl}/pair/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientNonce: pairingNonce }),
+      credentials: 'omit',
+    });
+    if (initResponse.ok) {
+      console.log('[HLS Bridge] Pair init sent — awaiting user approval on Android...');
+    } else {
+      console.warn('[HLS Bridge] Pair init failed:', initResponse.status);
+    }
+  } catch (err) {
+    console.warn('[HLS Bridge] Pair init error:', err.message);
   }
 
-  const pairData = await pairResponse.json();
-  if (!pairData.success || !pairData.credential) {
-    console.warn('[HLS Bridge] Pairing response missing credential');
-    isConnected = false;
-    return false;
+  // Step 4: Poll /pair until user approves (with exponential backoff)
+  // Max ~30 seconds of retries (6 attempts × ~5s interval)
+  const MAX_PAIR_RETRIES = 6;
+  for (let attempt = 0; attempt < MAX_PAIR_RETRIES; attempt++) {
+    await new Promise(r => setTimeout(r, 5000)); // Wait for user to see & tap notification
+
+    try {
+      const pairResponse = await fetch(`${_activeBaseUrl}/pair`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clientNonce: pairingNonce }),
+        credentials: 'omit',
+      });
+
+      if (pairResponse.ok) {
+        const pairData = await pairResponse.json();
+        if (pairData.success && pairData.credential) {
+          authToken = pairData.credential;
+          await saveToken(authToken);
+          isConnected = true;
+          reconnectAttempts = 0;
+          console.log('[HLS Bridge] Paired successfully!');
+          return true;
+        }
+      }
+
+      if (pairResponse.status !== 401 && pairResponse.status !== 403) {
+        console.log('[HLS Bridge] Pair succeeded with status', pairResponse.status);
+        const pairData = await pairResponse.json().catch(() => null);
+        if (pairData?.credential) {
+          authToken = pairData.credential;
+          await saveToken(authToken);
+          isConnected = true;
+          reconnectAttempts = 0;
+          return true;
+        }
+      }
+
+      console.log(`[HLS Bridge] Pair not yet approved (attempt ${attempt + 1}/${MAX_PAIR_RETRIES}), status: ${pairResponse.status}`);
+    } catch (err) {
+      console.warn(`[HLS Bridge] Pair attempt ${attempt + 1} failed:`, err.message);
+    }
   }
 
-  // Step 4: Store the paired credential
-  authToken = pairData.credential;
-  await saveToken(authToken);
-  isConnected = true;
-  reconnectAttempts = 0;
-  console.log('[HLS Bridge] Paired successfully, auth token stored');
-  return true;
+  console.warn('[HLS Bridge] Pairing timeout — user did not approve within timeframe');
+  isConnected = false;
+  return false;
 }
 
 /** Initialize connection on extension load. */
@@ -450,17 +383,7 @@ chrome.webRequest.onBeforeRequest.addListener(
   { urls: ['<all_urls>'], types: HLS_RESOURCE_TYPES }
 );
 
-// Capture request headers (User-Agent, Referer, Accept, …) keyed by requestId.
-chrome.webRequest.onBeforeSendHeaders.addListener(
-  (detail) => {
-    if (detail.url && (detail.url.startsWith(BRIDGE_BASE_URL) || detail.url.startsWith(_activeBaseUrl))) return;
-    storeRequestHeaders(detail.requestId, filterRequestHeaders(detail.requestHeaders));
-  },
-  { urls: ['<all_urls>'], types: HLS_RESOURCE_TYPES },
-  ['requestHeaders']
-);
-
-// Detect from response Content-Type and URL, correlating with the captured headers.
+// Detect from response Content-Type and URL.
 chrome.webRequest.onHeadersReceived.addListener(
   (detail) => {
     if (detail.url && (detail.url.startsWith(BRIDGE_BASE_URL) || detail.url.startsWith(_activeBaseUrl))) return;
@@ -469,13 +392,6 @@ chrome.webRequest.onHeadersReceived.addListener(
   { urls: ['<all_urls>'], types: HLS_RESOURCE_TYPES },
   ['responseHeaders']
 );
-
-// Clean up captured headers when a request completes or errors out.
-function forgetRequest(detail) {
-  pendingRequestHeaders.delete(detail.requestId);
-}
-chrome.webRequest.onCompleted.addListener(forgetRequest, { urls: ['<all_urls>'] });
-chrome.webRequest.onErrorOccurred.addListener(forgetRequest, { urls: ['<all_urls>'] });
 
 // Handle network connectivity changes
 if (typeof window !== 'undefined' && window.addEventListener) {
@@ -486,9 +402,6 @@ if (typeof window !== 'undefined' && window.addEventListener) {
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────────────
-
-// Initialize connection on extension load
-initTokenChangeListener();
 
 // Initial connection setup
 initConnection().then(() => {
@@ -501,102 +414,116 @@ initConnection().then(() => {
 
 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    // Allow responses to persist beyond the listener scope (required for async replies)
+    let sent = false;
+    const wrapSend = (resp) => {
+      if (!sent) { sent = true; sendResponse(resp); }
+    };
+
+    if (request.type === 'find_server') {
+      // Probe the known server port and return the reachable URL
+      verifyTokenValidity()
+        .then(valid => {
+          if (valid) {
+            wrapSend({ ok: true, body: { url: _activeBaseUrl } });
+          } else {
+            autoDiscoverAndAuth().then(reconnected => {
+              wrapSend({
+                ok: !!reconnected,
+                body: reconnected ? { url: _activeBaseUrl } : { url: null }
+              });
+            }).catch(() => wrapSend({ ok: false, body: { url: null } }));
+          }
+        })
+        .catch(err => wrapSend({ ok: false, body: { message: err.message } }));
+      return true; // async
+    }
+
     if (request.type === 'health_check') {
       verifyTokenValidity().then(valid => {
         if (valid) {
-          sendResponse({ ok: true, body: { status: 'running', port: 8765 } });
+          wrapSend({ ok: true, body: { status: 'running', port: 8765 } });
         } else {
-          // Try auto-discover once more
           autoDiscoverAndAuth().then(reconnected => {
-            sendResponse({ ok: !!reconnected, body: { message: !reconnected ? 'Server unreachable' : 'Re-connected' } });
-          }).catch(() => sendResponse({ ok: false, body: { message: 'Connection failed' } }));
+            wrapSend({ ok: !!reconnected, body: { message: !reconnected ? 'Server unreachable' : 'Re-connected' } });
+          }).catch(() => wrapSend({ ok: false, body: { message: 'Connection failed' } }));
         }
-      }).catch(err => sendResponse({ ok: false, body: { message: err.message } }));
-      return true; // Async response
+      }).catch(err => wrapSend({ ok: false, body: { message: err.message } }));
+      return true; // async
     }
 
     if (request.type === 'get_stream_count') {
-      if (authToken) {
-        fetch(`${_activeBaseUrl}/status`, {
-          method: 'GET',
-          headers: { 'Authorization': `Bearer ${authToken}` },
-          credentials: 'omit',
-        })
-          .then(res => res.json())
-          .then(data => sendResponse({ ok: true, body: data }))
-          .catch(err => sendResponse({ ok: false, body: { message: err.message } }));
-      } else {
-        // No token — try auto-discover then retry
-        autoDiscoverAndAuth().then(success => {
-          if (success && authToken) {
-            fetch(`${_activeBaseUrl}/status`, {
-              method: 'GET',
-              headers: { 'Authorization': `Bearer ${authToken}` },
-              credentials: 'omit',
-            })
-              .then(res => res.json())
-              .then(data => sendResponse({ ok: true, body: data }))
-              .catch(err => sendResponse({ ok: false, body: { message: err.message } }));
-          } else {
-            sendResponse({ ok: false, body: { message: 'No auth token — server unreachable' } });
+      // Query all content scripts for their known HLS URLs first.
+      // Falls back to server only when no content scripts respond.
+      chrome.tabs.query({}, tabs => {
+        const results = [];
+        let done = false;
+
+        function sendToTab(tabId) {
+          chrome.tabs.sendMessage(tabId, { type: 'get_video_urls' }, resp => {
+            if (chrome.runtime.lastError) return; // tab not ready or no CS installed
+            if (resp && Array.isArray(resp.urls)) {
+              results.push(...resp.urls);
+            }
+            if (results.length > 0 || tabs.every(t => t.id === tabId)) {
+              done = true;
+              wrapSend({ ok: true, body: { detectedStreams: results } });
+            }
+          });
+        }
+
+        tabs.forEach(sendToTab);
+
+        // Fallback: ask the Android server after a short delay if no tabs responded
+        setTimeout(() => {
+          if (!done) {
+            getFromBridge('/status')
+              .then(r => wrapSend(r))
+              .catch(() => wrapSend({ ok: false, body: { detectedStreams: [] } }));
           }
-        }).catch(() => sendResponse({ ok: false, body: { message: 'Auto-discovery failed' } }));
-      }
-      return true; // Async response
+        }, 800);
+      });
+      return true; // async
     }
 
-    if (request.type === 'send_test_message') {
-      const sendMsg = () => {
-        fetch(`${_activeBaseUrl}/message`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({
-            id: `test_${Date.now()}`,
-            type: 'test',
-            timestamp: Date.now(),
-            payload: { message: 'Test ping from extension' }
-          }),
-          credentials: 'omit',
-        })
-          .then(res => res.json())
-          .then(data => sendResponse({ ok: true, body: data }))
-          .catch(err => sendResponse({ ok: false, body: { message: err.message } }));
-      };
-      if (authToken) {
-        sendMsg();
-      } else {
-        autoDiscoverAndAuth().then(success => {
-          if (success) sendMsg();
-          else sendResponse({ ok: false, body: { message: 'No auth token' } });
-        }).catch(() => sendResponse({ ok: false, body: { message: 'Auto-discovery failed' } }));
+    if (request.type === 'credential_provisioned') {
+      authToken = request.credential;
+      saveToken(authToken).then(() => {
+        isConnected = true;
+        reconnectAttempts = 0;
+      });
+      wrapSend({ success: true });
+      return true;
+    }
+
+    if (request.type === 'download_hls') {
+      // Open the HLS stream URL directly in a new tab — no POST to Android needed.
+      const url = request.url || '';
+      if (!url) {
+        wrapSend({ ok: false, error: 'No URL provided' });
+        return true;
       }
-      return true; // Async response
+      chrome.tabs.create({ url, active: true }, tab => {
+        if (chrome.runtime.lastError) {
+          wrapSend({ ok: false, error: chrome.runtime.lastError.message });
+        } else {
+          console.log('[HLS Bridge] Opened stream in new tab:', url);
+          wrapSend({ ok: true });
+        }
+      });
+      return true;
+    }
+
+    // ── Get recently detected HLS streams for popup display ─────────────────────
+    if (request.type === 'get_recent_streams') {
+      const now = Date.now();
+      const streams = lastDetectedStreams
+        .filter(s => now - s.ts <= STREAM_DISPLAY_TTL_MS)
+        .map(s => ({ url: s.url, ts: s.ts }));
+      wrapSend({ ok: true, body: { streams } });
+      return true;
     }
 
     return false;
   });
-}
-
-/** Listen for token changes from pairing flow or storage. */
-function initTokenChangeListener() {
-  // Listen for token changes from the pairing flow or other sources
-  if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
-    chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-      if (request.type === 'credential_provisioned') {
-        // Credential was provisioned via the pairing flow
-        authToken = request.credential;
-        saveToken(authToken).then(() => {
-          console.log('[HLS Bridge] Credential stored in browser.storage.local');
-          isConnected = true;
-          reconnectAttempts = 0;
-        });
-        sendResponse({ success: true });
-        return true; // Keep message channel open
-      }
-      return false;
-    });
-  }
 }
