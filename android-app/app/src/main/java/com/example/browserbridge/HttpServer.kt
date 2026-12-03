@@ -2,7 +2,6 @@ package com.example.browserbridge
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.os.Build
 import android.util.Log
 import com.example.browserbridge.hls.HlsAnalyzer
 import com.example.browserbridge.hls.HlsAnalysisResult
@@ -10,9 +9,6 @@ import fi.iki.elonen.NanoHTTPD
 import org.json.JSONObject
 import org.json.JSONArray
 import java.util.UUID
-import java.net.Inet4Address
-import java.net.InetAddress
-import java.net.NetworkInterface
 
 /**
  * Lightweight HTTP server bound exclusively to 127.0.0.1.
@@ -30,7 +26,7 @@ class HttpServer(
     private val port: Int = 8765,
     /** Socket read timeout in milliseconds (default 10s). */
     private val socketReadTimeout: Int = 10_000
-) : NanoHTTPD("0.0.0.0", port) {
+) : NanoHTTPD("127.0.0.1", port) {
 
     private val sharedPrefs: SharedPreferences =
         context.getSharedPreferences("browser_bridge_prefs", android.content.Context.MODE_PRIVATE)
@@ -54,7 +50,7 @@ class HttpServer(
     override fun start() {
         super.start(socketReadTimeout)
         _running = true
-        android.util.Log.i(TAG, "HttpServer started on 0.0.0.0:$port (LAN: ${getLocalIpAddress()})")
+        android.util.Log.i(TAG, "HttpServer started on 127.0.0.1:$port")
     }
 
     override fun stop() {
@@ -83,8 +79,7 @@ class HttpServer(
                 uri == "/health" && method.equals("GET", ignoreCase = true) -> handleHealth(headers)
                 uri == "/status" && method.equals("GET", ignoreCase = true) -> handleStatus(headers)
                 uri == "/message" && method.equals("POST", ignoreCase = true) -> handleMessagePost(headers, parms, session)
-                uri == "/server-ip" && method.equals("GET", ignoreCase = true) -> handleServerIp()
-                (uri == "/message" || uri == "/pair" || uri == "/bootstrap" || uri == "/health" || uri == "/status" || uri == "/server-ip") &&
+                (uri == "/message" || uri == "/pair" || uri == "/bootstrap" || uri == "/health" || uri == "/status") &&
                     method.equals("OPTIONS", ignoreCase = true) -> handleCorsPreflight()
                 else -> newFixedLengthResponse(NanoHTTPD.Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not Found")
             }
@@ -111,9 +106,13 @@ class HttpServer(
         // Generate bootstrap credential once per install
         val bootCred = generateBootstrapCredential()
 
-        // Generate and persist a fresh pairing nonce for automatic pairing
+        // Generate and persist a fresh pairing nonce for automatic pairing (with creation timestamp)
         val nonce = UUID.randomUUID().toString()
-        sharedPrefs.edit().putString("pairing_nonce", nonce).apply()
+        val now = System.currentTimeMillis()
+        sharedPrefs.edit()
+            .putString("pairing_nonce", nonce)
+            .putLong("pairing_nonce_time", now)
+            .apply()
 
         val json = JSONObject()
         json.put("status", "ok")
@@ -133,7 +132,11 @@ class HttpServer(
      */
     fun startPairingFlow(): String {
         val nonce = UUID.randomUUID().toString()
-        sharedPrefs.edit().putString("pairing_nonce", nonce).apply()
+        val now = System.currentTimeMillis()
+        sharedPrefs.edit()
+            .putString("pairing_nonce", nonce)
+            .putLong("pairing_nonce_time", now)
+            .apply()
         return nonce
     }
 
@@ -163,17 +166,19 @@ class HttpServer(
         }
 
         val storedNonce = sharedPrefs.getString("pairing_nonce", null)
-        // Authorize if clientNonce matches storedNonce issued during /bootstrap,
-        // or if client provided a non-empty client nonce from an authorized extension origin
-        val isAuthorized = (storedNonce != null && storedNonce == clientNonce) || clientNonce.isNotEmpty()
-        if (!isAuthorized) {
+        val storedNonceTime = sharedPrefs.getLong("pairing_nonce_time", 0L)
+        // Nonce must match AND not have expired
+        if (storedNonce == null || System.currentTimeMillis() - storedNonceTime > PAIRING_NONCE_EXPIRY_MS) {
+            return errorResponse(NanoHTTPD.Response.Status.UNAUTHORIZED, "Nonce expired — please call /bootstrap again")
+        }
+        if (storedNonce != clientNonce) {
             return errorResponse(NanoHTTPD.Response.Status.UNAUTHORIZED, "Invalid or expired nonce")
         }
 
         // Generate fresh paired credential
         val pairedCred = UUID.randomUUID().toString()
         setAuthToken(pairedCred)
-        sharedPrefs.edit().remove("pairing_nonce").apply()
+        sharedPrefs.edit().remove("pairing_nonce").remove("pairing_nonce_time").apply()
 
         Log.i(TAG, "Pairing successful – credential established")
         val resp = JSONObject()
@@ -386,19 +391,27 @@ class HttpServer(
             return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Unsupported URL scheme: only http:// and https:// are allowed")
         }
 
-        // Extract optional headers from payload
+        // Extract optional headers from payload and enforce allowlist
+        val allowedHeaders = setOf(
+            "user-agent", "referer", "origin", "accept",
+            "accept-language", "accept-encoding"
+        )
         val headersJson = payload.optJSONObject("headers") ?: JSONObject()
         val headersMap = mutableMapOf<String, String>()
         val keys = headersJson.keys()
         while (keys.hasNext()) {
             val key = keys.next()
-            headersMap[key] = headersJson.getString(key)
+            if (key.lowercase() in allowedHeaders) {
+                headersMap[key] = headersJson.getString(key)
+            } else {
+                android.util.Log.w(TAG, "Dropped disallowed header: $key")
+            }
         }
 
         android.util.Log.i(TAG, "Analyzing HLS stream: $streamUrl")
 
         try {
-            val analyzer = HlsAnalyzer()
+            val analyzer = HlsAnalyzer(HlsAnalyzer.sharedClient)
             // Pass headers into HlsAnalyzer.analyze() so they are preserved for
             // fetching master manifests, variant manifests and media playlists.
             val result: HlsAnalysisResult = analyzer.analyze(streamUrl, headersMap)
@@ -518,40 +531,9 @@ class HttpServer(
             override fun getDescription(): String = description
         }
 
-    /** Return this device's local WiFi IP address, or "127.0.0.1" as fallback. */
-    private fun getLocalIpAddress(): String {
-        return try {
-            NetworkInterface.getNetworkInterfaces()
-                ?.asSequence()
-                ?.filter { it.isUp && !it.isLoopback }
-                ?.flatMap { it.inetAddresses.asSequence() }
-                ?.firstOrNull { addr ->
-                    addr is Inet4Address &&
-                        !addr.isLoopbackAddress &&
-                        !addr.isLinkLocalAddress &&
-                        !addr.isMulticastAddress
-                }
-                ?.hostAddress ?: "127.0.0.1"
-        } catch (_: Exception) { "127.0.0.1" }
-    }
-
-    /** Return this device's LAN IP so the extension can connect via the network interface. */
-    private fun handleServerIp(): Response {
-        val ip = getLocalIpAddress()
-        val json = JSONObject().apply {
-            put("localIP", ip)
-            put("port", port)
-            put("baseUrl", "http://$ip:$port")
-            put("localhostUrl", "http://127.0.0.1:$port")
-        }
-        return newFixedLengthResponse(
-            NanoHTTPD.Response.Status.OK, "application/json", json.toString()
-        ).also { resp ->
-            resp.addHeader("Access-Control-Allow-Origin", "*")
-        }
-    }
-
     companion object {
         const val TAG = "BrowserBridge"
+        /** Pairing nonce validity in milliseconds (5 minutes). */
+        const val PAIRING_NONCE_EXPIRY_MS = 5 * 60 * 1000L
     }
 }

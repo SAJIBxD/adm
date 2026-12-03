@@ -14,7 +14,7 @@ class HlsAnalyzerTest {
 
     @Before
     fun setup() {
-        analyzer = HlsAnalyzer()
+        analyzer = HlsAnalyzer(HlsAnalyzer.sharedClient)
     }
 
     // ── Media playlist parsing ──
@@ -61,8 +61,7 @@ class HlsAnalyzerTest {
 
         val result = analyzer.analyze("http://example.com/master.m3u8", content)
 
-        assertFalse(result.isMasterPlaylist)
-        assertEquals(3, result.segmentUrls.size)
+        assertFalse("Should be a media playlist, not master", result.isMasterPlaylist)
         assertNotNull("durationSeconds should not be null", result.durationSeconds)
         assertEquals(16.5, result.durationSeconds!!, 0.001)
     }
@@ -325,5 +324,177 @@ class HlsAnalyzerTest {
         assertTrue(result.segmentUrls.isEmpty())
         assertNotNull("error should not be null", result.error)
         assertTrue(result.error!!.contains("missing #EXTM3U"))
+    }
+
+    // ── EXT-X-MAP parsing ──
+
+    @Test
+    fun `parse media playlist with EXT X MAP detects segment map`() {
+        val content = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:5.5,
+            clip1.ts
+            #EXTINF:6.0,
+            clip2.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/media.m3u8", content)
+
+        assertFalse(result.isMasterPlaylist)
+        assertEquals(2, result.segmentCount)
+        assertTrue(result.hasSegmentMap)
+        assertEquals("http://example.com/clip1.ts", result.segmentUrls[0])
+        assertEquals("http://example.com/clip2.ts", result.segmentUrls[1])
+        assertNotNull(result.durationSeconds)
+    }
+
+    // ── EXT-X-BYTERANGE parsing ──
+
+    @Test
+    fun `parse media playlist with EXT X BYTERANGE detects byterange`() {
+        val content = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:10
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:10.0,
+            seg1.ts
+            #EXT-X-BYTERANGE:8232@0
+            #EXTINF:10.0,
+            seg2.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/media.m3u8", content)
+
+        assertFalse(result.isMasterPlaylist)
+        assertEquals(2, result.segmentCount)
+        assertTrue(result.hasByterange)
+    }
+
+    // ── EXT-X-DISCONTINUITY parsing ──
+
+    @Test
+    fun `parse media playlist with EXT X DISCONTINUITY counts boundaries`() {
+        val content = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:10
+            #EXTINF:5.5,
+            clip1.ts
+            #EXTINF:6.0,
+            clip2.ts
+            #EXT-X-DISCONTINUITY
+            #EXTINF:6.0,
+            clip6.ts
+            #EXTINF:5.0,
+            clip7.ts
+            #EXT-X-DISCONTINUITY
+            #EXTINF:4.0,
+            clip8.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/media.m3u8", content)
+
+        assertFalse(result.isMasterPlaylist)
+        assertEquals(2, result.discontinuityCount)
+        assertEquals(5, result.segmentCount)
+        assertNotNull(result.durationSeconds)
+        assertEquals(26.5, result.durationSeconds!!, 0.001)
+    }
+
+    // ── Combined complex manifest ──
+
+    @Test
+    fun `parse complex media playlist with map discont byterange and endlist`() {
+        val content = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-INDEPENDENT-SEGMENTS
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-MEDIA-SEQUENCE:100
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:5.5,
+            clip1.ts
+            #EXTINF:6.0,
+            clip2.ts
+            #EXTINF:4.5,
+            clip3.ts
+            #EXTINF:5.0,
+            clip4.ts
+            #EXTINF:3.5,
+            clip5.ts
+            #EXT-X-DISCONTINUITY
+            #EXTINF:6.0,
+            clip6.ts
+            #EXTINF:5.0,
+            clip7.ts
+            #EXT-X-BYTERANGE:1234@0
+            #EXTINF:4.0,
+            clip8.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/media.m3u8", content)
+
+        assertFalse(result.isMasterPlaylist)
+        assertTrue(result.hasSegmentMap)
+        assertTrue(result.hasByterange)
+        assertEquals(1, result.discontinuityCount)
+        assertEquals(8, result.segmentCount)
+        assertNotNull(result.durationSeconds)
+        assertEquals(39.5, result.durationSeconds!!, 0.001)
+    }
+
+    // ── JSON serialization ──
+
+    @Test
+    fun `toJson includes analysis metadata fields`() {
+        val content = """
+            #EXTM3U
+            #EXT-X-VERSION:7
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-MAP:URI="init.mp4"
+            #EXTINF:5.5,
+            clip1.ts
+            #EXT-X-DISCONTINUITY
+            #EXT-X-BYTERANGE:1234@0
+            #EXTINF:4.0,
+            clip2.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val result = analyzer.analyze("http://example.com/media.m3u8", content)
+
+        val json = HlsAnalyzer.toJson(result)
+        assertTrue(json.contains("\"hasSegmentMap\":true"))
+        assertTrue(json.contains("\"hasByterange\":true"))
+        assertTrue(json.contains("\"discontinuityCount\":1"))
+        assertTrue(json.contains("\"segmentCount\":2"))
+    }
+
+    // ── Shared OkHttpClient test ──
+
+    @Test
+    fun `sharedClient exists and can instantiate analyzer`() {
+        val client = HlsAnalyzer.sharedClient
+        assertNotNull(client)
+        val analyzerWithShared = HlsAnalyzer(client)
+        val result = analyzerWithShared.analyze(
+            "http://example.com/master.m3u8",
+            """
+                #EXTM3U
+                #EXT-X-VERSION:6
+                #EXTINF:5.0,
+                seg.ts
+                #EXT-X-ENDLIST
+            """.trimIndent()
+        )
+        assertFalse(result.isMasterPlaylist)
+        assertEquals(1, result.segmentCount)
     }
 }

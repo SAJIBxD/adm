@@ -2,8 +2,7 @@
 
 // ── Configuration ─────────────────────────────────────────────────────────────────
 const BRIDGE_BASE_URL = 'http://127.0.0.1:8765';
-const SERVER_IP_ENDPOINT = 'http://127.0.0.1:8765/server-ip';
-let _activeBaseUrl = BRIDGE_BASE_URL; // may be updated to LAN IP if localhost fails
+let _activeBaseUrl = BRIDGE_BASE_URL;
 const AUTH_KEY = 'bb_auth_token';
 const BOOTSTRAP_PATH = '/bootstrap';
 const PAIRING_PATH = '/message';
@@ -283,100 +282,27 @@ function showDetectionNotification(url, status) {
 }
 
 /**
- * Get the LAN IP address of the Android device from the server's /server-ip endpoint.
- * Returns null if unreachable.
- */
-async function getServerIpFromEndpoint() {
-  try {
-    const resp = await fetch(SERVER_IP_ENDPOINT, { method: 'GET', credentials: 'omit' });
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    return data.localIP || null;
-  } catch (e) {
-    console.log('[HLS Bridge] Could not query /server-ip:', e.message);
-    return null;
-  }
-}
-
-/**
- * Try switching from localhost to the device's LAN IP address.
- * Firefox for Android blocks extensions from accessing 127.0.0.1 via restrictedDomains.
- * Returns true if the fallback URL works.
- */
-async function tryLanIpFallback() {
-  // First, ask the server for its actual LAN IP
-  const lanIp = await getServerIpFromEndpoint();
-  if (lanIp) {
-    const newUrl = `http://${lanIp}:8765`;
-    console.log('[HLS Bridge] Server reports LAN IP:', lanIp, '— retrying with', newUrl);
-    _activeBaseUrl = newUrl;
-    // Verify connectivity
-    const testResp = await fetch(`${_activeBaseUrl}${BOOTSTRAP_PATH}`, {
-      method: 'GET',
-      credentials: 'omit',
-    });
-    if (testResp.ok) {
-      console.log('[HLS Bridge] LAN IP fallback successful');
-      return true;
-    }
-  }
-  console.warn('[HLS Bridge] LAN IP fallback failed — no valid local network path found');
-  return false;
-}
-
-/**
  * Automatic server discovery and authentication.
  * - Discovers the Android server via bootstrap endpoint
  * - Obtains credential through pairing mechanism
  * - Stores token in browser.storage.local
  * - Handles expired/invalid credentials
  * - Automatic reconnection after service restarts
- * - Falls back to device LAN IP if 127.0.0.1 is blocked by Firefox for Android
  */
 async function autoDiscoverAndAuth() {
   console.log('[HLS Bridge] Attempting automatic server discovery and authentication...');
   console.log('[HLS Bridge] Connecting via:', _activeBaseUrl);
 
   let bootstrapResponse;
-  let reachedServer = false;
 
-  // Step 1: Try bootstrap endpoint
   try {
     bootstrapResponse = await fetch(`${_activeBaseUrl}${BOOTSTRAP_PATH}`, {
       method: 'GET',
       credentials: 'omit',
     });
-    if (bootstrapResponse.ok) reachedServer = true;
+    if (!bootstrapResponse.ok) throw new Error(`Bootstrap returned ${bootstrapResponse.status}`);
   } catch (err) {
-    console.log('[HLS Bridge] Localhost connection failed:', err.message);
-    reachedServer = false;
-  }
-
-  // Fallback: if localhost failed and we haven't tried LAN IP yet
-  if (!reachedServer && _activeBaseUrl === BRIDGE_BASE_URL) {
-    console.log('[HLS Bridge] Trying LAN IP fallback...');
-    const lanOk = await tryLanIpFallback();
-    if (!lanOk) {
-      console.error('[HLS Bridge] Auto-discovery failed: both localhost and LAN IP unreachable');
-      isConnected = false;
-      return false;
-    }
-    // Retry bootstrap with LAN URL
-    try {
-      bootstrapResponse = await fetch(`${_activeBaseUrl}${BOOTSTRAP_PATH}`, {
-        method: 'GET',
-        credentials: 'omit',
-      });
-      if (bootstrapResponse.ok) reachedServer = true;
-    } catch (e) {
-      console.error('[HLS Bridge] LAN IP request also failed:', e.message);
-      isConnected = false;
-      return false;
-    }
-  }
-
-  if (!reachedServer || !bootstrapResponse.ok) {
-    console.warn('[HLS Bridge] Bootstrap endpoint not available, status:', bootstrapResponse?.status);
+    console.warn('[HLS Bridge] Bootstrap failed:', err.message);
     isConnected = false;
     return false;
   }

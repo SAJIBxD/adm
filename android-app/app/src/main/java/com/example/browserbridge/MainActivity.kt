@@ -31,21 +31,29 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import com.example.browserbridge.database.BridgeDatabase
+import com.example.browserbridge.database.DetectedStreamDao
+import com.example.browserbridge.database.DetectedStreamEntity
 import com.example.browserbridge.hls.HlsAudioTrack
 import com.example.browserbridge.hls.HlsSubtitleTrack
 import com.example.browserbridge.hls.HlsVariant
-import java.util.Collections
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -98,51 +106,186 @@ data class DetectedStream(
 )
 
 object DetectedStreamStore {
-    private val MAX_STREAMS = 50
-    // Use a synchronized mutable list — mutations happen on the HttpServer thread,
-    // reads happen on the main (Compose) thread via collectAsState().
-    private val _list = Collections.synchronizedList(mutableListOf<DetectedStream>())
+    private const val MAX_STREAMS = 50
     private val _state = MutableStateFlow<List<DetectedStream>>(emptyList())
 
     @JvmField
     val streams: StateFlow<List<DetectedStream>> = _state
 
+    private var _dbDatabase: BridgeDatabase? = null
+
+    fun initDatabase(database: BridgeDatabase) {
+        _dbDatabase = database
+        loadFromDatabase()
+    }
+
+    private fun loadFromDatabase() {
+        CoroutineScope(Dispatchers.IO).launch {
+            val dao = _dbDatabase?.detectedStreamDao() ?: return@launch
+            dao.getAll().collect { entities ->
+                val streams = entities.map { it.toDomain() }.take(MAX_STREAMS)
+                _state.value = streams
+            }
+        }
+    }
+
     /** Add or update a stream by URL. Avoids duplicate entries. */
     fun addOrUpdate(stream: DetectedStream) {
-        val current = synchronized(_list) {
-            val copy = _list.toMutableList()
-            val idx = copy.indexOfFirst { it.url == stream.url }
-            if (idx >= 0) copy[idx] = stream.copy(detectedAt = System.currentTimeMillis())
-            else copy.add(stream)
-            // Evict oldest to enforce MAX_STREAMS
-            while (copy.size > MAX_STREAMS) copy.removeAt(0)
-            copy
+        val entity = stream.toEntity()
+        CoroutineScope(Dispatchers.IO).launch {
+            val dao = _dbDatabase?.detectedStreamDao() ?: run { _state.value += stream; return@launch }
+            dao.insertOrReplace(entity)
+            // Reload after insert (debounced by Room)
+            val fresh = dao.getAll().first() ?: emptyList()
+            _state.value = fresh.map { it.toDomain() }.take(MAX_STREAMS)
         }
-        _state.value = current
     }
 
     fun updateStatus(url: String, status: String, error: String? = null) {
-        val current = synchronized(_list) {
-            val copy = _list.toMutableList()
-            val idx = copy.indexOfFirst { it.url == url }
-            if (idx >= 0) copy[idx] = copy[idx].copy(status = status, error = error)
-            else return  // not found, nothing to update
-            while (copy.size > MAX_STREAMS) copy.removeAt(0)
-            copy
+        CoroutineScope(Dispatchers.IO).launch {
+            val dao = _dbDatabase?.detectedStreamDao() ?: return@launch
+            val existing = dao.getByUrl(url) ?: return@launch
+            val updated = existing.copy(status = status, error = error)
+            dao.update(updated)
+            val fresh = dao.getAll().first() ?: emptyList()
+            _state.value = fresh.map { it.toDomain() }.take(MAX_STREAMS)
         }
-        _state.value = current
     }
 
     fun clearOld(maxAgeMs: Long = 5 * 60 * 1000L) {
-        val now = System.currentTimeMillis()
-        val recent = synchronized(_list) {
-            _list.filter { now - it.detectedAt < maxAgeMs }.toMutableList()
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        CoroutineScope(Dispatchers.IO).launch {
+            val dao = _dbDatabase?.detectedStreamDao() ?: return@launch
+            dao.deleteOlderThan(cutoff)
+            val fresh = dao.getAll().first() ?: emptyList()
+            _state.value = fresh.map { it.toDomain() }.take(MAX_STREAMS)
         }
-        _list.clear()
-        _list.addAll(recent)
-        _state.value = recent
     }
 }
+
+/** Convert entity → domain model. */
+private fun DetectedStreamEntity.toDomain(): DetectedStream = DetectedStream(
+    id = id,
+    url = url,
+    pageUrl = pageUrl,
+    detectedAt = detectedAt,
+    variants = parseJson(variantsJson) { json ->
+        val arr = JSONArray(json)
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            HlsVariant(
+                url = o.optString("url"),
+                bandwidth = o.getInt("bandwidth"),
+                averageBandwidth = if (o.has("averageBandwidth")) o.optInt("averageBandwidth") else null,
+                resolution = if (o.has("resolution")) o.optString("resolution") else null,
+                videoCodec = if (o.has("videoCodec")) o.optString("videoCodec") else null,
+                audioCodec = if (o.has("audioCodec")) o.optString("audioCodec") else null,
+                framesPerSecond = if (o.has("framesPerSecond")) o.optDouble("framesPerSecond").toFloat() else null,
+                videoRange = if (o.has("videoRange")) o.optString("videoRange") else null,
+                audioGroup = if (o.has("audioGroup")) o.optString("audioGroup") else null,
+                subtitleGroup = if (o.has("subtitleGroup")) o.optString("subtitleGroup") else null,
+            )
+        }
+    },
+    audioTracks = parseJson(audioTracksJson) { json ->
+        val arr = JSONArray(json)
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            HlsAudioTrack(
+                url = if (o.has("url")) o.optString("url") else null,
+                name = o.getString("name"),
+                language = if (o.has("language")) o.optString("language") else null,
+                characteristics = if (o.has("characteristics")) o.optString("characteristics") else null,
+                intrinsic = o.getBoolean("intrinsic"),
+                groupId = if (o.has("groupId")) o.optString("groupId") else null,
+                isDefault = o.getBoolean("isDefault"),
+                isAutoselect = o.getBoolean("isAutoselect"),
+                isForced = o.getBoolean("isForced"),
+                instreamId = if (o.has("instreamId")) o.optString("instreamId") else null
+            )
+        }
+    },
+    subtitleTracks = parseJson(subtitleTracksJson) { json ->
+        val arr = JSONArray(json)
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            HlsSubtitleTrack(
+                url = if (o.has("url")) o.optString("url") else null,
+                name = o.getString("name"),
+                language = if (o.has("language")) o.optString("language") else null,
+                characteristics = if (o.has("characteristics")) o.optString("characteristics") else null,
+                intrinsic = o.getBoolean("intrinsic"),
+                groupId = if (o.has("groupId")) o.optString("groupId") else null,
+                isDefault = o.getBoolean("isDefault"),
+                isAutoselect = o.getBoolean("isAutoselect"),
+                isForced = o.getBoolean("isForced"),
+                instreamId = if (o.has("instreamId")) o.optString("instreamId") else null
+            )
+        }
+    },
+    status = status,
+    error = error
+)
+
+/** Convert domain model → entity. */
+private fun DetectedStream.toEntity(): DetectedStreamEntity = DetectedStreamEntity(
+    id = id,
+    url = url,
+    pageUrl = pageUrl,
+    detectedAt = detectedAt,
+    status = status,
+    error = error,
+    variantsJson = serializeJson(variants) { v ->
+        JSONObject().apply {
+            put("url", v.url ?: "")
+            put("bandwidth", v.bandwidth)
+            v.averageBandwidth?.let { put("averageBandwidth", it) }
+            v.resolution?.let { put("resolution", it) }
+            v.videoCodec?.let { put("videoCodec", it) }
+            v.audioCodec?.let { put("audioCodec", it) }
+            v.framesPerSecond?.let { put("framesPerSecond", it) }
+            v.videoRange?.let { put("videoRange", it) }
+            v.audioGroup?.let { put("audioGroup", it) }
+            v.subtitleGroup?.let { put("subtitleGroup", it) }
+        }
+    },
+    audioTracksJson = serializeJson(audioTracks) { t ->
+        JSONObject().apply {
+            put("name", t.name)
+            t.url?.let { put("url", it) }
+            t.language?.let { put("language", it) }
+            t.characteristics?.let { put("characteristics", it) }
+            put("intrinsic", t.intrinsic)
+            t.groupId?.let { put("groupId", it) }
+            put("isDefault", t.isDefault)
+            put("isAutoselect", t.isAutoselect)
+            put("isForced", t.isForced)
+            t.instreamId?.let { put("instreamId", it) }
+        }
+    },
+    subtitleTracksJson = serializeJson(subtitleTracks) { t ->
+        JSONObject().apply {
+            put("name", t.name)
+            t.url?.let { put("url", it) }
+            t.language?.let { put("language", it) }
+            t.characteristics?.let { put("characteristics", it) }
+            put("intrinsic", t.intrinsic)
+            t.groupId?.let { put("groupId", it) }
+            put("isDefault", t.isDefault)
+            put("isAutoselect", t.isAutoselect)
+            put("isForced", t.isForced)
+            t.instreamId?.let { put("instreamId", it) }
+        }
+    }
+)
+
+private fun <T : Any> parseJson(json: String, parser: (String) -> List<T>): List<T> = try {
+    val arr = JSONArray(json)
+    if (arr.length() == 0) emptyList() else parser(json)
+} catch (_: Exception) { emptyList() }
+
+private fun <T : Any> serializeJson(items: List<T>, serializer: (T) -> JSONObject): String =
+    JSONArray(items.map { serializer(it) }).toString()
 
 @Composable
 fun DetectedStreamCard(stream: DetectedStream) {
@@ -220,6 +363,9 @@ fun BridgeApp() {
 
     // Auto-start the foreground service when the app launches
     DisposableEffect(Unit) {
+        val app = context.applicationContext as BrowserBridgeApp
+        DetectedStreamStore.initDatabase(app.database)
+
         // Start the server immediately on app launch
         try {
             val intent = Intent(context, ServerService::class.java)

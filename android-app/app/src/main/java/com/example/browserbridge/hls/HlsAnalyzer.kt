@@ -22,69 +22,83 @@ import java.util.concurrent.TimeUnit
  * - Attribute parsing with quoted values containing commas
  * - Empty and malformed playlist validation
  */
-class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
-    .connectTimeout(10, TimeUnit.SECONDS)
-    .readTimeout(10, TimeUnit.SECONDS)
-    .build()) {
+class HlsAnalyzer(private val client: OkHttpClient) {
 
     companion object {
         const val TAG = "HlsAnalyzer"
 
-        fun toJson(result: HlsAnalysisResult): org.json.JSONObject {
-            val json = org.json.JSONObject().apply {
-                put("url", result.url)
-                put("isMasterPlaylist", result.isMasterPlaylist)
-                put("contentType", result.contentType)
-                put("segmentUrls", result.segmentUrls.toList())
-                put("durationSeconds", result.durationSeconds ?: org.json.JSONObject.NULL)
-                put("error", result.error ?: org.json.JSONObject.NULL)
-                val variantsJson = org.json.JSONArray()
-                result.variants.forEach { v ->
-                    variantsJson.put(org.json.JSONObject().apply {
-                        put("url", v.url)
-                        put("bandwidth", v.bandwidth)
-                        put("averageBandwidth", v.averageBandwidth ?: org.json.JSONObject.NULL)
-                        put("resolution", v.resolution ?: org.json.JSONObject.NULL)
-                        put("videoCodec", v.videoCodec ?: org.json.JSONObject.NULL)
-                        put("audioCodec", v.audioCodec ?: org.json.JSONObject.NULL)
-                        put("framesPerSecond", v.framesPerSecond ?: org.json.JSONObject.NULL)
-                        put("videoRange", v.videoRange ?: org.json.JSONObject.NULL)
-                        put("audioGroup", v.audioGroup ?: org.json.JSONObject.NULL)
-                        put("subtitleGroup", v.subtitleGroup ?: org.json.JSONObject.NULL)
-                    })
-                }
-                put("variants", variantsJson)
-                val audioJson = org.json.JSONArray()
-                result.audioTracks.forEach { t ->
-                    audioJson.put(org.json.JSONObject().apply {
-                        put("url", t.url ?: org.json.JSONObject.NULL)
-                        put("name", t.name)
-                        put("language", t.language ?: org.json.JSONObject.NULL)
-                        put("characteristics", t.characteristics ?: org.json.JSONObject.NULL)
-                        put("groupId", t.groupId ?: org.json.JSONObject.NULL)
-                        put("default", t.isDefault)
-                        put("autoselect", t.isAutoselect)
-                        put("forced", t.isForced)
-                    })
-                }
-                put("audioTracks", audioJson)
-                val subsJson = org.json.JSONArray()
-                result.subtitleTracks.forEach { t ->
-                    subsJson.put(org.json.JSONObject().apply {
-                        put("url", t.url ?: org.json.JSONObject.NULL)
-                        put("name", t.name)
-                        put("language", t.language ?: org.json.JSONObject.NULL)
-                        put("characteristics", t.characteristics ?: org.json.JSONObject.NULL)
-                        put("groupId", t.groupId ?: org.json.JSONObject.NULL)
-                        put("default", t.isDefault)
-                        put("autoselect", t.isAutoselect)
-                        put("forced", t.isForced)
-                    })
-                }
-                put("subtitleTracks", subsJson)
-            }
-            return json
+        /** Shared OkHttpClient used across all analyzer instances to reuse connections. */
+        val sharedClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
+                .build()
         }
+
+        fun toJson(result: HlsAnalysisResult): String {
+            val sb = StringBuilder()
+            sb.append("{")
+            sb.append("\"url\":${quote(result.url)},")
+            sb.append("\"isMasterPlaylist\":${result.isMasterPlaylist},")
+            sb.append("\"contentType\":${quote(result.contentType)},")
+            sb.append("\"segmentUrls\":[${result.segmentUrls.joinToString(",") { quote(it) }}],")
+            sb.append("\"durationSeconds\":${if (result.durationSeconds != null) result.durationSeconds else "null"},")
+            sb.append("\"error\":${if (result.error != null) quote(result.error) else "null"},")
+            sb.append("\"hasSegmentMap\":${result.hasSegmentMap},")
+            sb.append("\"hasByterange\":${result.hasByterange},")
+            sb.append("\"discontinuityCount\":${result.discontinuityCount},")
+            sb.append("\"segmentCount\":${result.segmentCount},")
+            // variants
+            sb.append("\"variants\":[")
+            result.variants.forEachIndexed { i, v ->
+                if (i > 0) sb.append(",")
+                sb.append("{")
+                sb.append("\"url\":${quote(v.url)},")
+                sb.append("\"bandwidth\":${v.bandwidth},")
+                sb.append("\"averageBandwidth\":${v.averageBandwidth ?: "null"},")
+                sb.append("\"resolution\":${v.resolution?.let { quote(it) } ?: "null"},")
+                sb.append("\"videoCodec\":${v.videoCodec?.let { quote(it) } ?: "null"},")
+                sb.append("\"audioCodec\":${v.audioCodec?.let { quote(it) } ?: "null"},")
+                sb.append("\"framesPerSecond\":${v.framesPerSecond ?: "null"},")
+                sb.append("\"videoRange\":${v.videoRange?.let { quote(it) } ?: "null"},")
+                sb.append("\"audioGroup\":${v.audioGroup?.let { quote(it) } ?: "null"},")
+                sb.append("\"subtitleGroup\":${v.subtitleGroup?.let { quote(it) } ?: "null"}")
+                sb.append("}")
+            }
+            sb.append("],")
+            // audioTracks
+            sb.append("\"audioTracks\":[")
+            result.audioTracks.forEachIndexed { i, t ->
+                if (i > 0) sb.append(",")
+                sb.append("{")
+                sb.append("\"name\":${quote(t.name)},")
+                sb.append("\"language\":${t.language?.let { quote(it) } ?: "null"},")
+                sb.append("\"groupId\":${t.groupId?.let { quote(it) } ?: "null"},")
+                sb.append("\"default\":${t.isDefault},")
+                sb.append("\"autoselect\":${t.isAutoselect},")
+                sb.append("\"forced\":${t.isForced}")
+                sb.append("}")
+            }
+            sb.append("],")
+            // subtitleTracks
+            sb.append("\"subtitleTracks\":[")
+            result.subtitleTracks.forEachIndexed { i, t ->
+                if (i > 0) sb.append(",")
+                sb.append("{")
+                sb.append("\"name\":${quote(t.name)},")
+                sb.append("\"language\":${t.language?.let { quote(it) } ?: "null"},")
+                sb.append("\"groupId\":${t.groupId?.let { quote(it) } ?: "null"},")
+                sb.append("\"default\":${t.isDefault},")
+                sb.append("\"autoselect\":${t.isAutoselect},")
+                sb.append("\"forced\":${t.isForced}")
+                sb.append("}")
+            }
+            sb.append("]")
+            sb.append("}")
+            return sb.toString()
+        }
+
+        private fun quote(s: String): String = "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\""
     }
 
     /**
@@ -392,10 +406,32 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
     private fun parseMediaPlaylist(baseUrl: String, lines: List<String>, contentType: String): HlsAnalysisResult {
         val segments = mutableListOf<String>()
         var totalDuration = 0.0
+        var hasSegmentMap = false
+        var hasByterange = false
+        var discontinuityCount = 0
+        var segmentCount = 0
 
         var i = 0
         while (i < lines.size) {
             val line = lines[i].trim()
+
+            // Parse EXT-X-MAP for segment header URI
+            if (line.startsWith("#EXT-X-MAP:")) {
+                val mapUri = parseAttribute(line, "URI")
+                if (mapUri != null) {
+                    hasSegmentMap = true
+                }
+            }
+
+            // Parse EXT-X-DISCONTINUITY tag
+            if (line == "#EXT-X-DISCONTINUITY") {
+                discontinuityCount++
+            }
+
+            // Parse EXT-X-BYTERANGE on the segment URL line or preceding tag
+            if (line.startsWith("#EXT-X-BYTERANGE:")) {
+                hasByterange = true
+            }
 
             // Parse duration from #EXTINF:<duration>,<optional title>
             if (line.startsWith("#EXTINF:")) {
@@ -409,7 +445,10 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
             // Collect segment URLs (non-comment, non-empty lines)
             if (!line.startsWith("#") && line.isNotEmpty()) {
                 val segmentUrl = resolveUrl(baseUrl, line)
-                if (segmentUrl != null) segments.add(segmentUrl)
+                if (segmentUrl != null) {
+                    segments.add(segmentUrl)
+                    segmentCount++
+                }
             }
 
             i++
@@ -420,7 +459,11 @@ class HlsAnalyzer(private val client: OkHttpClient = OkHttpClient.Builder()
             isMasterPlaylist = false,
             segmentUrls = segments,
             durationSeconds = if (totalDuration > 0) totalDuration else null,
-            contentType = contentType
+            contentType = contentType,
+            hasSegmentMap = hasSegmentMap,
+            hasByterange = hasByterange,
+            discontinuityCount = discontinuityCount,
+            segmentCount = segmentCount
         )
     }
 

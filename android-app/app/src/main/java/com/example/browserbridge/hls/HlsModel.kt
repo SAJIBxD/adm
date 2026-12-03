@@ -66,5 +66,13 @@ data class HlsAnalysisResult(
     val durationSeconds: Double? = null,
     val contentType: String = "application/vnd.apple.mpegurl",
     /** Human-readable error message when analysis failed (network, parse, invalid manifest). */
-    val error: String? = null
+    val error: String? = null,
+    /** True if EXT-X-MAP was present (separate segment header/init segment required). */
+    val hasSegmentMap: Boolean = false,
+    /** True if EXT-X-BYTERANGE appeared on any segment line. */
+    val hasByterange: Boolean = false,
+    /** Count of EXT-X-DISCONTINUITY tags encountered. */
+    val discontinuityCount: Int = 0,
+    /** Number of segments parsed from media playlist. */
+    val segmentCount: Int = 0
 )

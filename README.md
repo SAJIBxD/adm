@@ -10,7 +10,7 @@ Bidirectional communication between a Firefox Android WebExtension and a standal
 
 ```
 project/
-  android-app/            # Kotlin + Jetpack Compose + NanoHTTPD
+  android-app/            # Kotlin + Jetpack Compose + NanoHTTPD + Room
   firefox-extension/      # Manifest V2 WebExtension
   README.md               # This file
 ```
@@ -64,28 +64,55 @@ Auth via `Authorization: Bearer <token>` header.
 
 ## Endpoints
 
-| Method | Path      | Auth Required | Description                  |
-|--------|-----------|---------------|------------------------------|
-| GET    | /health   | No            | Server status & port         |
-| GET    | /status   | No            | Running flag + auth token    |
-| POST   | /message  | Yes (Bearer)  | Receive message, return reply|
-| OPTIONS| /message  | No            | CORS preflight               |
+| Method | Path        | Auth Required | Description                  |
+|--------|-------------|---------------|------------------------------|
+| GET    | /health     | No            | Server status & port         |
+| GET    | /status     | No            | Running flag                 |
+| GET    | /bootstrap  | No            | Issue pairing nonce (CORS restricted) |
+| POST   | /pair       | No            | Exchange nonce for credential |
+| POST   | /message    | Yes (Bearer)  | Receive message, return reply|
+| OPTIONS| *           | No            | CORS preflight               |
 
 All responses are JSON with `Content-Type: application/json` and appropriate CORS headers.
 
 ---
 
+## Security Features (Milestone 3)
+
+### Pairing Flow
+The app uses a **nonce-based pairing system** instead of manual token entry:
+
+1. Extension calls `GET /bootstrap` → receives a unique pairing nonce
+2. Extension sends nonce to Android via local broadcast
+3. Android shows pairing notification; user taps to confirm
+4. Android's `PairingManager` validates nonce (5-minute expiry, single-use)
+5. On success, both sides store the same credential — no manual copy/paste needed
+
+### Security Measures
+- **Auto-generated credentials**: Random UUID paired per installation, never hardcoded
+- **Nonce expiry**: Pairing nonces expire after 5 minutes
+- **Single-use nonces**: Each nonce can only be used once
+- **Header allowlist**: `/analyze_hls` requests accept only whitelisted headers (`user-agent`, `referer`, `origin`, `accept`, `accept-language`, `accept-encoding`)
+- **Token never exposed in UI**: The auth token is masked in the notification ("••••••••••••••••")
+- **Localhost binding**: Server listens only on `127.0.0.1:8765`
+- **Request size limit**: ~1 MB enforced on all POST bodies
+
+### HLS Analysis Security
+When analyzing HLS streams, the server only accepts specific headers that won't leak sensitive auth data through request forwarding.
+
+---
+
 ## Android App
 
-**Tech stack:** Kotlin, Jetpack Compose (Material 3), NanoHTTPD 2.3.1, Foreground Service.
+**Tech stack:** Kotlin, Jetpack Compose (Material 3), NanoHTTPD 2.3.1, Room Database (KSP).
 
 ### Key design decisions
 
 - **Bind address:** `127.0.0.1` exclusively — never `0.0.0.0`. The server is unreachable from any other device or network interface.
 - **Foreground service type:** `connectedDevice` — the correct type for a localhost-bound server communicating with another local app. Declared on API 34+; falls back gracefully on older versions.
-- **Auth token:** Randomly generated UUID per server start, returned by `/status`, required as `Authorization: Bearer` on `/message`.
-- **Request size limit:** ~1 MB enforced in `handleMessagePost()`.
-- **CORS:** Preflight handled; `Access-Control-Allow-Headers` includes both `Content-Type` and `Authorization` so the extension can send authenticated requests across origins.
+- **Database:** Room with KSP annotation processor. Schema versioned for safe migrations.
+- **HLS parser:** Pure Kotlin `HlsAnalyzer` class supports master/media playlists, EXT-X-MAP, EXT-X-BYTERANGE, EXT-X-DISCONTINUITY.
+- **Connection pooling:** Shared `OkHttpClient` instance across all analyzer operations.
 
 ### Building
 
@@ -138,18 +165,34 @@ These are granted automatically on Firefox Android (no user prompt). They must b
 ## Testing the Flow
 
 1. Install both apps on the same device/emulator
-2. Open the Android app → tap **Start Integration** → note the auth token and port
+2. Open the Android app → tap **Start Integration** → server starts automatically
 3. Open Firefox Android → install the extension → open its popup
-4. Paste the auth token → tap **Connect** (should show green "Connected")
-5. Tap **Test Message** → verify the Android logcat shows `"Received message: id=msg_…"` and the popup displays the JSON response
-6. Minimize the Android app → wait → repeat step 5 → confirm it still works (foreground service keeps the server alive)
-7. Return to the Android app → tap **Stop Integration** → confirm the notification disappears and subsequent extension requests fail
+4. The popup should auto-discover the server and initiate pairing
+5. Approve the pairing request on the Android notification
+6. Once paired, tap **Test Message** → verify the Android logcat shows `"Received message: id=msg_…"` and the popup displays the JSON response
+7. Minimize the Android app → wait → repeat step 6 → confirm it still works (foreground service keeps the server alive)
+8. Return to the Android app → tap **Stop Integration** → confirm the notification disappears and subsequent extension requests fail
 
 ### Observing logs
 
 ```bash
-adb logcat -s BrowserBridge
+adb logcat -s BrowserBridge HlsAnalyzer
 ```
+
+---
+
+## Unit Tests
+
+Run all unit tests from the project root:
+
+```bash
+cd android-app
+./gradlew testDebugUnitTest
+```
+
+Current coverage includes:
+- **HlsAnalyzerTest** (27 tests): Master/media playlist parsing, codec classification, relative URL resolution, EXT-X-MAP/BYTERANGE/DISCONTINUITY handling, JSON serialization
+- **PairingManagerTest** (20 tests): Nonce generation, validation, expiry, single-use enforcement, edge cases
 
 ---
 
@@ -162,7 +205,7 @@ Based on research into Mozilla documentation and Bugzilla:
 | **Manifest version** | Use V2. MV3 is experimental on Android (Beta 120+); V2 is stable since Firefox 48. |
 | **Host permissions** | Declare both `http://localhost/*` and `http://127.0.0.1/*` — they are treated as different origins by CORS. Do NOT include port numbers in the pattern (Firefox strips them anyway). |
 | **CORS with host permissions** | With host_permissions granted, `fetch()` works for same-port requests even cross-origin. MV3 background scripts have a separate bug ([#2052000](https://bugzilla.mozilla.org/show_bug.cgi?id=2052000)) but popups (our case) work correctly. |
-| **LNA blocking** | Android 17 blocks local-network TCP unless the *calling app* holds `ACCESS_LOCAL_NETWORK`/`NEARBY_DEVICES`. This applies to the Android app, not Firefox. For Firefox itself, set `network.lna.block_insecure_contexts` to `false` in `about:config` if connections are silently dropped (fixed in Firefox 156). |
+| **LNA blocking** | Android 14+ blocks local-network TCP unless the *calling app* holds `ACCESS_LOCAL_NETWORK`/`NEARBY_DEVICES`. This applies to the Android app, not Firefox. For Firefox itself, set `network.lna.block_insecure_contexts` to `false` in `about:config` if connections are silently dropped (fixed in Firefox 156). |
 | **Background operation** | Tested conceptually — the foreground service with `START_STICKY` ensures the server survives app UI closure. Actual device testing required for confirmation. |
 
 **Sources:**
@@ -179,11 +222,10 @@ Based on research into Mozilla documentation and Bugzilla:
 
 ## Known Limitations
 
-1. **No auto-detection of the server.** The extension requires the user to manually enter the auth token shown by the Android app. A more polished version could use mDNS/Bonjour or a QR code to exchange this information.
-2. **Firefox LNA restriction.** On Android 14+ devices running Firefox 155 or earlier, localhost fetches may be blocked until `network.lna.block_insecure_contexts` is set to `false` in `about:config`. Workaround documented above.
-3. **Port hardcoded in extension.** The extension assumes port 8765. In production, consider reading it from `/status` or making it configurable in the popup.
-4. **No HTTPS.** The server is plaintext HTTP on localhost — acceptable for a POC but insufficient for anything exposed beyond the device.
-5. **Single-session token rotation.** Restarting the Android app generates a new token; the extension must re-enter it.
+1. **No HTTPS.** The server is plaintext HTTP on localhost — acceptable for a POC but insufficient for anything exposed beyond the device.
+2. **Single-session token rotation.** Restarting the Android app generates a new token; the extension must re-pair.
+3. **Port assumed.** The extension assumes port 8765; consider making it configurable.
+4. **No rate limiting.** The server processes all requests without throttling.
 
 ---
 
@@ -191,5 +233,5 @@ Based on research into Mozilla documentation and Bugzilla:
 
 - Not a video downloader.
 - Not a custom browser or GeckoView integration.
-- Not production-grade security (no rate limiting, no TLS, no session management beyond a static token).
+- Not production-grade security (no TLS, no session management beyond pairing nonces).
 - Not tested on real hardware — the flow is sound but actual device verification is needed before relying on it.

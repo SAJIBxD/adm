@@ -141,10 +141,13 @@ class ServerService : Service() {
     /** Start the pairing flow and return a nonce for the extension. */
     fun startPairingFlow(): String {
         pairingNonce = UUID.randomUUID().toString()
-        // Store the nonce in SharedPreferences for extension to retrieve
         val prefs = getSharedPreferences("browser_bridge_prefs", Context.MODE_PRIVATE)
         val nonce = pairingNonce!!
-        prefs.edit().putString("pairing_nonce", nonce).apply()
+        val now = System.currentTimeMillis()
+        prefs.edit()
+            .putString("pairing_nonce", nonce)
+            .putLong("pairing_nonce_time", now)
+            .apply()
         return nonce
     }
 

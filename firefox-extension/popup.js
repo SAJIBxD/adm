@@ -45,25 +45,13 @@ function getAuthToken() {
   });
 }
 
-/** Find the actual server URL (try localhost first, then LAN IP). */
+/** Find the actual server URL (localhost only — no LAN fallback). */
 async function findServerUrl() {
-  // Try localhost first
-  const localResult = await fetchWithTimeout('http://127.0.0.1:8765/health').catch(() => null);
-  if (localResult?.ok) {
-    console.log('[Popup] Using localhost');
+  const result = await fetchWithTimeout('http://127.0.0.1:8765/health').catch(() => null);
+  if (result?.ok) {
+    console.log('[Popup] Connected via localhost');
     return 'http://127.0.0.1:8765';
   }
-
-  // Fall back to LAN IP
-  const lanResult = await fetchWithTimeout('http://127.0.0.1:8765/server-ip').catch(() => null);
-  if (lanResult?.ok) {
-    const ip = lanResult.body?.localIP;
-    if (ip) {
-      console.log('[Popup] Using LAN IP:', ip);
-      return `http://${ip}:8765`;
-    }
-  }
-
   return null;
 }
 
