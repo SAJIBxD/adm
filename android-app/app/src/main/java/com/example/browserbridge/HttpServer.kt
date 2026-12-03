@@ -5,12 +5,14 @@ import android.content.SharedPreferences
 import android.util.Log
 import com.example.browserbridge.hls.HlsAnalyzer
 import com.example.browserbridge.hls.HlsAnalysisResult
+import com.example.browserbridge.database.DownloadJobEntity
 import com.example.browserbridge.security.PairingManager
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONObject
 import org.json.JSONArray
 import java.security.MessageDigest
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -42,7 +44,13 @@ class HttpServer(
      * approval notification. MUST show the notification before returning —
      * there is no second notification path.
      */
-    private val onPairingRequested: (nonce: String) -> Unit = {}
+    private val onPairingRequested: (nonce: String) -> Unit = {},
+    /**
+     * Download controller. Defaults to the app-wide [DownloadManager]
+     * singleton; tests inject a fake here because the real one requires
+     * Room (a Context-backed database the test stub cannot provide).
+     */
+    val downloadManager: DownloadJobController = DownloadManager.getInstance(context)
 ) : NanoHTTPD("127.0.0.1", port) {
 
     private val sharedPrefs: SharedPreferences =
@@ -340,6 +348,31 @@ class HttpServer(
             streamsArray.put(obj)
         }
         json.put("detectedStreams", streamsArray)
+
+        // Download jobs (HLS downloads). Failure of this projection must not
+        // take the whole /status response down — fall back to an empty array.
+        val jobsArray = JSONArray()
+        try {
+            for (job in runBlocking { downloadManager.snapshot() }) {
+                val jo = JSONObject()
+                jo.put("id", job.id)
+                jo.put("streamUrl", job.streamUrl)
+                jo.put("pageUrl", job.pageUrl)
+                jo.put("fileName", job.fileName)
+                jo.put("status", job.status)
+                jo.put("completedSegments", job.completedSegments)
+                jo.put("totalSegments", job.totalSegments)
+                job.phase?.let { jo.put("phase", it) }
+                job.outputPath?.let { jo.put("outputPath", it) }
+                job.error?.let { jo.put("error", it) }
+                jo.put("createdAt", job.createdAt)
+                jo.put("updatedAt", job.updatedAt)
+                jobsArray.put(jo)
+            }
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "Failed to project download jobs to /status", e)
+        }
+        json.put("downloadJobs", jobsArray)
         val resp = newFixedLengthResponse(NanoHTTPD.Response.Status.OK, "application/json", json.toString())
         resp.addHeader("Access-Control-Allow-Origin", "*")
         return resp
@@ -403,6 +436,9 @@ class HttpServer(
         val msgType = json.optString("type", "")
         if (msgType == "analyze_hls") {
             return handleAnalyzeHlsAsync(id, json)
+        }
+        if (msgType == "download_hls") {
+            return handleDownloadHls(id, json)
         }
 
         // Build response for other message types
@@ -519,6 +555,107 @@ class HttpServer(
         return resp
     }
 
+    /**
+     * Handles `download_hls`: enqueues an HLS download job via
+     * [DownloadJobController] and returns 202 with the job id. The download
+     * runs inside the Android app (DownloadManager workers); progress is
+     * observable through /status's `downloadJobs` array.
+     *
+     * Mirrors handleAnalyzeHlsAsync's validation: payload required, url
+     * required, http/https only, header allowlist.
+     */
+    private fun handleDownloadHls(id: String, json: JSONObject): Response {
+        val payload = json.optJSONObject("payload")
+        if (payload == null) {
+            return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Missing payload")
+        }
+
+        val streamUrl = payload.optString("url", "").trim()
+        if (streamUrl.isEmpty()) {
+            return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Missing required field 'url' in payload")
+        }
+
+        if (!streamUrl.startsWith("http://") && !streamUrl.startsWith("https://")) {
+            return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Unsupported URL scheme: only http:// and https:// are allowed")
+        }
+
+        // Same header allowlist as analysis: only browser-safe headers reach the CDN.
+        val allowedHeaders = setOf(
+            "user-agent", "referer", "origin", "accept",
+            "accept-language", "accept-encoding"
+        )
+        val headersJson = payload.optJSONObject("headers") ?: JSONObject()
+        val headersMap = mutableMapOf<String, String>()
+        val keys = headersJson.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            if (key.lowercase() in allowedHeaders) {
+                headersMap[key] = headersJson.getString(key)
+            } else {
+                android.util.Log.w(TAG, "Dropped disallowed header: $key")
+            }
+        }
+
+        // Soft cap: refuse when the download queue is already loaded so the
+        // extension can back off instead of piling up invisible work.
+        val activeCount = try {
+            runBlocking { downloadManager.activeJobCount() }
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "activeJobCount failed", e)
+            0
+        }
+        if (activeCount >= DownloadJobController.MAX_ACTIVE_DOWNLOADS) {
+            android.util.Log.w(TAG, "Download queue full ($activeCount active) — returning 503")
+            return errorResponse(NanoHTTPD.Response.Status.SERVICE_UNAVAILABLE,
+                "Download queue is full — try again later")
+        }
+
+        val job: DownloadJobEntity? = try {
+            runBlocking { downloadManager.enqueue(streamUrl, payload.optString("pageUrl", ""), headersMap) }
+        } catch (e: Exception) {
+            android.util.Log.e(TAG, "Download enqueue failed for $streamUrl", e)
+            null
+        }
+        if (job == null) {
+            // enqueue returns null only on an active-duplicate for the same URL.
+            val existing = runBlocking {
+                downloadManager.snapshot().firstOrNull {
+                    it.streamUrl == streamUrl && it.status in ACTIVE_STATUSES
+                }
+            }
+            val respJson = JSONObject()
+            respJson.put("success", false)
+            respJson.put("id", id)
+            respJson.put("type", "hls_download_duplicate")
+            respJson.put("error", "A download for this stream is already queued or running")
+            existing?.let { respJson.put("jobId", it.id) }
+            respJson.put("timestamp", System.currentTimeMillis())
+            val resp = newFixedLengthResponse(
+                httpStatus(409, "Conflict"),
+                "application/json",
+                respJson.toString(2)
+            )
+            resp.addHeader("Access-Control-Allow-Origin", "*")
+            return resp
+        }
+
+        android.util.Log.i(TAG, "HLS download queued job=${job.id} url=$streamUrl")
+        val respJson = JSONObject()
+        respJson.put("success", true)
+        respJson.put("id", id)
+        respJson.put("type", "hls_download_queued")
+        respJson.put("jobId", job.id)
+        respJson.put("fileName", job.fileName)
+        respJson.put("timestamp", System.currentTimeMillis())
+        val resp = newFixedLengthResponse(
+            httpStatus(202, "Accepted"),
+            "application/json",
+            respJson.toString(2)
+        )
+        resp.addHeader("Access-Control-Allow-Origin", "*")
+        return resp
+    }
+
     // ── CORS / Auth helpers ───────────────────────────────────────────
 
     private fun handleCorsPreflight(): Response {
@@ -588,5 +725,10 @@ class HttpServer(
 
     companion object {
         const val TAG = "BrowserBridge"
+
+        /** Download job statuses that count as active for dedup checks. */
+        val ACTIVE_STATUSES = setOf(
+            DownloadManager.STATUS_QUEUED, DownloadManager.STATUS_RUNNING
+        )
     }
 }

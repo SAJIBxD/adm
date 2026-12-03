@@ -687,22 +687,32 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
     }
 
     if (request.type === 'download_hls') {
-      // Post the HLS URL to Android for analysis/download.
+      // Queue a real download job on Android (Phase 3): the bridge validates,
+      // enqueues into the Room-backed DownloadManager, and returns 202 with a
+      // jobId. Progress is observable via /status's downloadJobs array.
       const url = request.url || '';
       if (!url) {
         wrapSend({ ok: false, error: 'No URL provided' });
         return true;
       }
-      // Build message identical to notifyAndroid's structure.
       const message = {
         id: `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        type: 'analyze_hls',
+        type: 'download_hls',
         timestamp: Date.now(),
-        payload: { url, detectedBy: 'popup_download' },
+        payload: {
+          url,
+          pageUrl: request.pageUrl || '',
+          headers: request.headers || {},
+        },
       };
       postToBridge(message).then(result => {
         if (result.ok) {
           wrapSend({ ok: true, body: result.body });
+        } else if (result.status === 409) {
+          // Android already has an active job for this stream.
+          wrapSend({ ok: false, error: 'Download already in progress for this stream' });
+        } else if (result.status === 503) {
+          wrapSend({ ok: false, error: 'Download queue on Android is full — try again later' });
         } else {
           wrapSend({ ok: false, error: result.error || `status ${result.status}` });
         }

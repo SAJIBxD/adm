@@ -8,12 +8,13 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [DetectedStreamEntity::class],
-    version = 2,
+    entities = [DetectedStreamEntity::class, DownloadJobEntity::class],
+    version = 3,
     exportSchema = false
 )
 abstract class BridgeDatabase : RoomDatabase() {
     abstract fun detectedStreamDao(): DetectedStreamDao
+    abstract fun downloadJobDao(): DownloadJobDao
 
     companion object {
         @Volatile
@@ -80,6 +81,42 @@ abstract class BridgeDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Creates the `download_jobs` table for v3 (HLS download jobs).
+         * Column names follow the same snake_case convention Room derives
+         * from the @ColumnInfo annotations on DownloadJobEntity. The named
+         * index on `stream_url` mirrors the @Index declaration — Room
+         * validates indices by name (see MIGRATION_1_2 step 4).
+         */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `download_jobs` (
+                      `id` TEXT NOT NULL,
+                      `stream_url` TEXT NOT NULL,
+                      `page_url` TEXT NOT NULL,
+                      `headers_json` TEXT NOT NULL,
+                      `file_name` TEXT NOT NULL,
+                      `output_path` TEXT,
+                      `status` TEXT NOT NULL,
+                      `phase` TEXT,
+                      `error` TEXT,
+                      `completed_segments` INTEGER NOT NULL,
+                      `total_segments` INTEGER NOT NULL,
+                      `created_at` INTEGER NOT NULL,
+                      `updated_at` INTEGER NOT NULL,
+                      PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                database.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_download_jobs_stream_url` " +
+                        "ON `download_jobs`(`stream_url`)"
+                )
+            }
+        }
+
         fun getDatabase(context: Context): BridgeDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -87,7 +124,7 @@ abstract class BridgeDatabase : RoomDatabase() {
                     BridgeDatabase::class.java,
                     "bridge_database"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                 INSTANCE = instance
                 instance

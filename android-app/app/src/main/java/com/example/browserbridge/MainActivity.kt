@@ -29,6 +29,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
@@ -39,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import com.example.browserbridge.database.BridgeDatabase
 import com.example.browserbridge.database.DetectedStreamDao
 import com.example.browserbridge.database.DetectedStreamEntity
+import com.example.browserbridge.database.DownloadJobEntity
 import com.example.browserbridge.hls.HlsAudioTrack
 import com.example.browserbridge.hls.HlsSubtitleTrack
 import com.example.browserbridge.hls.HlsVariant
@@ -90,11 +92,15 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun DetectedStreamsSection() {
+fun DetectedStreamsSection(
+    downloadJobs: List<DownloadJobEntity>,
+    onDownload: (DetectedStream) -> Unit,
+    onCancelDownload: (String) -> Unit
+) {
     val detectedStreams = remember { DetectedStreamStore }
     val streams by detectedStreams.streams.collectAsState()
 
-    if (streams.isEmpty()) return
+    if (streams.isEmpty() && downloadJobs.isEmpty()) return
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -107,12 +113,30 @@ fun DetectedStreamsSection() {
             )
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(streams) { stream ->
-                    DetectedStreamCard(stream = stream)
+                    val job = downloadJobs.firstOrNull { it.streamUrl == stream.url && it.isActive() }
+                    DetectedStreamCard(
+                        stream = stream,
+                        activeJob = job,
+                        onDownload = onDownload,
+                        onCancelDownload = onCancelDownload
+                    )
+                }
+                // Orphaned jobs (stream no longer in the detected list) stay
+                // visible until they finish so their outcome is never dropped.
+                val orphanJobs = downloadJobs.filter { job ->
+                    job.isActive() && streams.none { it.url == job.streamUrl }
+                }
+                items(orphanJobs) { job ->
+                    DownloadJobCard(job = job, onCancel = onCancelDownload)
                 }
             }
         }
     }
 }
+
+/** A job is active while queued or running — the states a card can act on. */
+private fun DownloadJobEntity.isActive(): Boolean =
+    status == DownloadManager.STATUS_QUEUED || status == DownloadManager.STATUS_RUNNING
 
 data class DetectedStream(
     val id: String,
@@ -309,7 +333,12 @@ private fun <T : Any> serializeJson(items: List<T>, serializer: (T) -> JSONObjec
     JSONArray(items.map { serializer(it) }).toString()
 
 @Composable
-fun DetectedStreamCard(stream: DetectedStream) {
+fun DetectedStreamCard(
+    stream: DetectedStream,
+    activeJob: DownloadJobEntity? = null,
+    onDownload: (DetectedStream) -> Unit = {},
+    onCancelDownload: (String) -> Unit = {}
+) {
     val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(stream.detectedAt))
     val baseName = stream.url.substringAfterLast('/').takeIf { it.isNotEmpty() } ?: stream.url
 
@@ -371,6 +400,77 @@ fun DetectedStreamCard(stream: DetectedStream) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            if (activeJob != null) {
+                DownloadProgressRow(job = activeJob, onCancel = { onCancelDownload(activeJob.id) })
+            } else if (stream.status == "analyzed" && stream.variants.isNotEmpty()) {
+                Button(
+                    onClick = { onDownload(stream) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Download")
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Inline progress row on a stream card while its download is queued/running.
+ * Shows the pipeline phase and segment counts; tapping Cancel cancels the job.
+ */
+@Composable
+private fun DownloadProgressRow(job: DownloadJobEntity, onCancel: () -> Unit) {
+    val phaseLabel = when (job.phase) {
+        "ANALYZING" -> "Preparing"
+        "DOWNLOADING" -> "Downloading"
+        "REMUXING" -> "Packaging MP4"
+        else -> "Queued"
+    }
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (job.totalSegments > 0) "$phaseLabel ${job.completedSegments}/${job.totalSegments}"
+                else if (job.status == DownloadManager.STATUS_QUEUED) "Queued — waiting for a slot"
+                else phaseLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Button(onClick = onCancel) {
+                Text("Cancel", style = MaterialTheme.typography.labelSmall)
+            }
+        }
+        if (job.totalSegments > 0 && job.status == DownloadManager.STATUS_RUNNING) {
+            androidx.compose.material3.LinearProgressIndicator(
+                progress = { job.completedSegments.toFloat() / job.totalSegments },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+/** Standalone card for a job whose stream is no longer in the detected list. */
+@Composable
+private fun DownloadJobCard(job: DownloadJobEntity, onCancel: (String) -> Unit) {
+    val baseName = job.streamUrl.substringAfterLast('/').takeIf { it.isNotEmpty() } ?: job.streamUrl
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = baseName,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+            )
+            DownloadProgressRow(job = job, onCancel = { onCancel(job.id) })
         }
     }
 }
@@ -381,6 +481,11 @@ fun BridgeApp() {
     var isRunning by remember { mutableStateOf(false) }
     var authToken by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("Initializing...") }
+
+    // Room-backed job state; recomposes the stream cards as downloads progress.
+    val downloadManager = remember { DownloadManager.getInstance(context) }
+    val downloadJobs by downloadManager.jobs.collectAsState(initial = emptyList())
+    val coroutineScope = rememberCoroutineScope()
 
     // Android 13+ requires a runtime grant for POST_NOTIFICATIONS. Without it the
     // pairing approval notification never appears and pairing cannot complete.
@@ -510,7 +615,21 @@ fun BridgeApp() {
                         style = MaterialTheme.typography.labelSmall
                     )
                     Spacer(modifier = Modifier.height(16.dp))
-                    DetectedStreamsSection()
+                    DetectedStreamsSection(
+                        downloadJobs = downloadJobs,
+                        onDownload = { stream ->
+                            coroutineScope.launch {
+                                try {
+                                    downloadManager.enqueue(stream.url, stream.pageUrl, emptyMap())
+                                } catch (e: Exception) {
+                                    DetectedStreamStore.updateStatus(
+                                        stream.url, "error", "Download failed: ${e.message}"
+                                    )
+                                }
+                            }
+                        },
+                        onCancelDownload = { jobId -> downloadManager.cancel(jobId) }
+                    )
                 }
             }
         }

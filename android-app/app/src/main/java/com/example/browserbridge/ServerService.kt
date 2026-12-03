@@ -8,7 +8,15 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import com.example.browserbridge.database.DownloadJobEntity
 import fi.iki.elonen.NanoHTTPD
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 /**
  * Android Service that hosts the NanoHTTPD server for the Browser Bridge.
@@ -18,6 +26,17 @@ import fi.iki.elonen.NanoHTTPD
  * - Provides accessor methods for auth token and server port
  */
 class ServerService : Service() {
+
+    /** Application-scoped download manager (Room-backed); owned by the app singleton. */
+    private val downloadManager: DownloadManager by lazy {
+        DownloadManager.getInstance(this)
+    }
+
+    /** Collects job-state changes while any download is active to drive the notification. */
+    private var jobsObserver: Job? = null
+
+    /** Job ids already rendered at their current progress — avoids notification spam. */
+    private var lastNotifiedSnapshot: Map<String, Pair<String, Int>> = emptyMap()
 
     companion object {
         const val CHANNEL_ID = "browser_bridge_channel"
@@ -31,6 +50,9 @@ class ServerService : Service() {
         const val EXTRA_PAIRING_NONCE = "com.example.browserbridge.extra.PAIRING_NONCE"
         const val ACTION_PAIRING_APPROVE = "com.example.browserbridge.action.PAIRING_APPROVE"
         const val ACTION_PAIRING_REJECT = "com.example.browserbridge.action.PAIRING_REJECT"
+
+        /** Job statuses that render as active in the foreground notification. */
+        val ACTIVE_JOB_STATUSES = setOf(DownloadManager.STATUS_QUEUED, DownloadManager.STATUS_RUNNING)
     }
 
     /** Binder for clients to interact with the service. */
@@ -40,6 +62,9 @@ class ServerService : Service() {
 
     private val binder = LocalBinder()
 
+    /** Service-lifetime coroutine scope for observing job state. */
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     /** The HTTP server instance, owned entirely by this service. */
     private var httpServer: HttpServer? = null
 
@@ -47,6 +72,7 @@ class ServerService : Service() {
         super.onCreate()
         android.util.Log.i(TAG, "ServerService onCreate")
         createNotificationChannel()
+        observeDownloadJobs()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -93,6 +119,7 @@ class ServerService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         android.util.Log.i(TAG, "ServerService onDestroy")
+        serviceScope.cancel()
         stopServer()
     }
 
@@ -110,6 +137,16 @@ class ServerService : Service() {
         )
         server.start()
         httpServer = server
+
+        // Recovery: re-enqueue jobs left QUEUED/RUNNING by process death.
+        // Room rows persisted before the workers launched make this safe.
+        serviceScope.launch {
+            try {
+                downloadManager.restorePendingJobs()
+            } catch (e: Exception) {
+                android.util.Log.e(TAG, "Download job restore failed", e)
+            }
+        }
 
         val notification = buildNotification(server.serverPort)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -143,21 +180,65 @@ class ServerService : Service() {
         return httpServer?.serverPort ?: 8765
     }
 
-    private fun buildNotification(port: Int): android.app.Notification {
+    private fun buildNotification(port: Int, activeJobs: List<DownloadJobEntity> = emptyList()): android.app.Notification {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val pendingIntent = android.app.PendingIntent.getActivity(this, 0, intent,
             android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT)
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Browser Bridge Active")
-            .setContentText("HTTP server on 127.0.0.1:$port")
             .setSmallIcon(android.R.drawable.ic_menu_manage)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
+            .setOnlyAlertOnce(true)
+
+        val running = activeJobs.filter { it.status == DownloadManager.STATUS_RUNNING }
+        if (running.isEmpty()) {
+            builder.setContentText("HTTP server on 127.0.0.1:$port")
+        } else {
+            // Determinate bar for the first running job; header counts the rest.
+            val first = running.first()
+            val total = first.totalSegments
+            if (total > 0) {
+                builder.setProgress(total, first.completedSegments.coerceAtMost(total), false)
+            } else {
+                builder.setProgress(0, 0, true)
+            }
+            val label = when (first.phase) {
+                "REMUXING" -> "Remuxing"
+                "ANALYZING" -> "Preparing"
+                else -> "Downloading"
+            }
+            val detail = if (total > 0) " (${first.completedSegments}/$total)" else ""
+            val extra = if (running.size > 1) " +${running.size - 1} more" else ""
+            builder.setContentText("$label$detail$extra")
+        }
+        return builder.build()
+    }
+
+    /**
+     * Reposts the foreground notification whenever active download jobs change
+     * (status or segment progress). Emits only when the visible summary
+     * actually differs — segment callbacks arrive frequently.
+     */
+    private fun observeDownloadJobs() {
+        jobsObserver = serviceScope.launch {
+            downloadManager.jobs.collect { jobs ->
+                val active = jobs.filter { it.status in ACTIVE_JOB_STATUSES }
+                val summary = active.associate { job ->
+                    job.id to (job.status to job.completedSegments)
+                }
+                if (summary == lastNotifiedSnapshot) return@collect
+                lastNotifiedSnapshot = summary
+                if (httpServer?.isRunning == true) {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm.notify(NOTIFICATION_ID, buildNotification(getServerPort(), active))
+                }
+            }
+        }
     }
 
     /**

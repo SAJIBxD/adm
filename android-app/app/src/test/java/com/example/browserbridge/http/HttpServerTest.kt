@@ -1,6 +1,11 @@
 package com.example.browserbridge.http
 
+import com.example.browserbridge.DownloadJobController
+import com.example.browserbridge.DownloadManager
 import com.example.browserbridge.HttpServer
+import com.example.browserbridge.database.DownloadJobEntity
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -24,11 +29,13 @@ class HttpServerTest {
 
     private var port = 0
     private lateinit var server: HttpServer
+    private lateinit var fakeJobs: FakeDownloadJobController
 
     @Before
     fun setUp() {
         port = findFreePort()
-        server = HttpServer(TestContext(), port)
+        fakeJobs = FakeDownloadJobController()
+        server = HttpServer(TestContext(), port, downloadManager = fakeJobs)
         server.start()
     }
 
@@ -199,7 +206,8 @@ class HttpServerTest {
         val requested = java.util.Collections.synchronizedList(mutableListOf<String>())
         server.stop()
         port = findFreePort()
-        server = HttpServer(TestContext(), port, onPairingRequested = { requested.add(it) })
+        server = HttpServer(TestContext(), port, onPairingRequested = { requested.add(it) },
+            downloadManager = FakeDownloadJobController())
         server.start()
 
         val bootstrapBody = fetchGet("http://127.0.0.1:$port/bootstrap", mapOf("origin" to "moz-extension://test"))
@@ -304,6 +312,120 @@ class HttpServerTest {
         val body = """{"id":"no-payload","type":"analyze_hls"}"""
         val (_, respCode, _) = fetchPostWithCode("http://127.0.0.1:$port/message", body, authToken = cred)
         assertEquals(400, respCode)
+    }
+
+    // ── download_hls submission (Phase 3) ──────────────────────────────
+
+    @Test
+    fun `download_hls POST returns 202 with job id and file name`() {
+        val cred = doPairingFlow()
+        val body = """{"id":"dl-1","type":"download_hls","payload":{"url":"http://example.com/stream.m3u8","pageUrl":"http://example.com/page"}}"""
+        val (_, respCode, _) = fetchPostWithCode("http://127.0.0.1:$port/message", body, authToken = cred)
+        assertEquals(202, respCode)
+        assertEquals(1, fakeJobs.enqueued.size)
+        val req = fakeJobs.enqueued.single()
+        assertEquals("http://example.com/stream.m3u8", req.first)
+        assertEquals("http://example.com/page", req.second)
+    }
+
+    @Test
+    fun `download_hls missing payload returns 400`() {
+        val cred = doPairingFlow()
+        val body = """{"id":"dl-no-payload","type":"download_hls"}"""
+        val (_, respCode, _) = fetchPostWithCode("http://127.0.0.1:$port/message", body, authToken = cred)
+        assertEquals(400, respCode)
+        assertEquals(0, fakeJobs.enqueued.size)
+    }
+
+    @Test
+    fun `download_hls missing url returns 400`() {
+        val cred = doPairingFlow()
+        val body = """{"id":"dl-no-url","type":"download_hls","payload":{"pageUrl":"http://example.com"}}"""
+        val (_, respCode, _) = fetchPostWithCode("http://127.0.0.1:$port/message", body, authToken = cred)
+        assertEquals(400, respCode)
+        assertEquals(0, fakeJobs.enqueued.size)
+    }
+
+    @Test
+    fun `download_hls rejects ftp URL scheme`() {
+        val cred = doPairingFlow()
+        val body = """{"id":"dl-bad","type":"download_hls","payload":{"url":"ftp://bad.url/m.m3u8"}}"""
+        val (_, respCode, _) = fetchPostWithCode("http://127.0.0.1:$port/message", body, authToken = cred)
+        assertEquals(400, respCode)
+        assertEquals(0, fakeJobs.enqueued.size)
+    }
+
+    @Test
+    fun `download_hls duplicate returns 409`() {
+        val cred = doPairingFlow()
+        fakeJobs.forceDuplicate = true
+        val body = """{"id":"dl-dup","type":"download_hls","payload":{"url":"http://example.com/stream.m3u8"}}"""
+        val (respBody, respCode, _) = fetchPostWithCode("http://127.0.0.1:$port/message", body, authToken = cred)
+        assertEquals(409, respCode)
+        val obj = JSONObject(respBody)
+        assertEquals("hls_download_duplicate", obj.getString("type"))
+    }
+
+    @Test
+    fun `download_hls returns 503 when the queue is saturated`() {
+        val cred = doPairingFlow()
+        fakeJobs.activeCountOverride = DownloadJobController.MAX_ACTIVE_DOWNLOADS
+        val body = """{"id":"dl-full","type":"download_hls","payload":{"url":"http://example.com/stream.m3u8"}}"""
+        val (respBody, respCode, _) = fetchPostWithCode("http://127.0.0.1:$port/message", body, authToken = cred)
+        assertEquals(503, respCode)
+        assertEquals(0, fakeJobs.enqueued.size)
+        assertTrue(JSONObject(respBody).getString("message").contains("full"))
+    }
+
+    @Test
+    fun `download_hls drops disallowed headers and forwards allowlisted ones`() {
+        val cred = doPairingFlow()
+        val payload = mapOf(
+            "url" to "http://example.com/stream.m3u8",
+            "headers" to mapOf(
+                "user-agent" to "Mozilla/5.0 Test",
+                "referer" to "http://example.com/page",
+                "cookie" to "session=should-not-pass",
+                "authorization" to "Bearer should-not-pass"
+            )
+        )
+        val payloadJson = JSONObject(payload as Map<*, *>).toString()
+        val body = """{"id":"dl-hdr","type":"download_hls","payload":$payloadJson}"""
+        val (_, respCode, _) = fetchPostWithCode("http://127.0.0.1:$port/message", body, authToken = cred)
+        assertEquals(202, respCode)
+        val headers = fakeJobs.enqueued.single().third
+        assertEquals("Mozilla/5.0 Test", headers["user-agent"])
+        assertEquals("http://example.com/page", headers["referer"])
+        assertFalse(headers.containsKey("cookie"))
+        assertFalse(headers.containsKey("authorization"))
+    }
+
+    @Test
+    fun `download_hls without auth returns 401 and never enqueues`() {
+        val body = """{"id":"dl-unauth","type":"download_hls","payload":{"url":"http://example.com/stream.m3u8"}}"""
+        val (_, respCode, _) = fetchPostWithCode("http://127.0.0.1:$port/message", body, authToken = null)
+        assertEquals(401, respCode)
+        assertEquals(0, fakeJobs.enqueued.size)
+    }
+
+    @Test
+    fun `status projects downloadJobs array from the controller`() {
+        val cred = doPairingFlow()
+        fakeJobs.emit(listOf(
+            DownloadJobEntity(
+                id = "job-1", streamUrl = "http://example.com/s.m3u8", pageUrl = "http://example.com/",
+                fileName = "hls_abc", status = DownloadManager.STATUS_RUNNING, phase = "DOWNLOADING",
+                completedSegments = 3, totalSegments = 10, createdAt = 1L, updatedAt = 2L
+            )
+        ))
+        val statusBody = fetchGet("http://127.0.0.1:$port/status", authToken = cred)
+        val obj = JSONObject(statusBody)
+        assertTrue(obj.has("downloadJobs"))
+        val job = obj.getJSONArray("downloadJobs").getJSONObject(0)
+        assertEquals("job-1", job.getString("id"))
+        assertEquals("RUNNING", job.getString("status"))
+        assertEquals(3, job.getInt("completedSegments"))
+        assertEquals(10, job.getInt("totalSegments"))
     }
 
     // ── Expiry / state management ───────────────────────────────────────
@@ -576,5 +698,63 @@ private class InMemoryPrefs : android.content.SharedPreferences {
         private fun notify(key: String?) {
             if (key != null) listeners.forEach { it.onSharedPreferenceChanged(this@InMemoryPrefs, key) }
         }
+    }
+}
+
+// ── Fake DownloadJobController ─────────────────────────────────────────
+
+/**
+ * In-memory [DownloadJobController] for HTTP tests. Records enqueue requests,
+ * exposes the job list as a StateFlow, and lets tests force the duplicate
+ * (null enqueue result) and saturated-queue paths.
+ */
+private class FakeDownloadJobController : DownloadJobController {
+
+    /** (streamUrl, pageUrl, headers) of every enqueue call, in call order. */
+    val enqueued = mutableListOf<Triple<String, String, Map<String, String>>>()
+
+    /** When true, enqueue returns null — the "active job already exists" path. */
+    var forceDuplicate = false
+
+    /** Overrides [activeJobCount] to test the 503 saturation path. */
+    var activeCountOverride: Int = 0
+
+    private val jobsFlow = MutableStateFlow<List<DownloadJobEntity>>(emptyList())
+
+    override val jobs: Flow<List<DownloadJobEntity>> = jobsFlow
+
+    override suspend fun snapshot(): List<DownloadJobEntity> = jobsFlow.value
+
+    override suspend fun enqueue(
+        streamUrl: String,
+        pageUrl: String,
+        headers: Map<String, String>
+    ): DownloadJobEntity? {
+        enqueued.add(Triple(streamUrl, pageUrl, headers))
+        if (forceDuplicate) return null
+        val job = DownloadJobEntity(
+            id = "job-${enqueued.size}",
+            streamUrl = streamUrl,
+            pageUrl = pageUrl,
+            fileName = "hls_test_${enqueued.size}",
+            status = DownloadManager.STATUS_QUEUED,
+            createdAt = 0L,
+            updatedAt = 0L
+        )
+        jobsFlow.value = jobsFlow.value + job
+        return job
+    }
+
+    override suspend fun activeJobCount(): Int = activeCountOverride
+
+    override fun cancel(jobId: String) {
+        jobsFlow.value = jobsFlow.value.map {
+            if (it.id == jobId) it.copy(status = DownloadManager.STATUS_CANCELLED) else it
+        }
+    }
+
+    /** Test hook: push a job list into the flow as if the DB had emitted it. */
+    fun emit(jobs: List<DownloadJobEntity>) {
+        jobsFlow.value = jobs
     }
 }
