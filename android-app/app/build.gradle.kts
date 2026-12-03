@@ -82,6 +82,7 @@ dependencies {
     implementation(libs.nanohttpd.core)
     implementation(libs.nanohttpd.webserver)
     implementation(libs.okhttp)
+    implementation(libs.kotlinx.coroutines.android)
     implementation(libs.room.runtime)
     ksp(libs.room.compiler)
     implementation(libs.room.ktx)

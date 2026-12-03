@@ -18,7 +18,13 @@ data class HlsVariant(
     val associatedAudio: List<HlsAudioTrack> = emptyList(),
     /** Subtitle renditions associated via SUBTITLES group reference. */
     val associatedSubtitles: List<HlsSubtitleTrack> = emptyList()
-)
+) {
+    /** Horizontal resolution from [resolution] ("1280x720" → 1280), null when undeclared. */
+    val width: Int? get() = resolution?.substringBefore('x')?.toIntOrNull()
+
+    /** Vertical resolution from [resolution] ("1280x720" → 720), null when undeclared. */
+    val height: Int? get() = resolution?.substringAfter('x')?.toIntOrNull()
+}
 
 /**
  * Represents an audio rendition (external or inline).
