@@ -46,6 +46,7 @@ import java.util.Locale
 import com.example.browserbridge.hls.HlsAudioTrack
 import com.example.browserbridge.hls.HlsSubtitleTrack
 import com.example.browserbridge.hls.HlsVariant
+import java.util.Collections
 import java.util.concurrent.ConcurrentLinkedQueue
 
 class MainActivity : ComponentActivity() {
@@ -100,56 +101,47 @@ data class DetectedStream(
 
 object DetectedStreamStore {
     private val MAX_STREAMS = 50
-    private val _streams = ConcurrentLinkedQueue<DetectedStream>()
+    // Use a synchronized mutable list — mutations happen on the HttpServer thread,
+    // reads happen on the main (Compose) thread via collectAsState().
+    private val _list = Collections.synchronizedList(mutableListOf<DetectedStream>())
     private val _state = MutableStateFlow<List<DetectedStream>>(emptyList())
 
+    @JvmField
     val streams: StateFlow<List<DetectedStream>> = _state
 
     /** Add or update a stream by URL. Avoids duplicate entries. */
     fun addOrUpdate(stream: DetectedStream) {
-        val existingIndex = _streams.toList().indexOfFirst { it.url == stream.url }
-        val updated = if (existingIndex >= 0) {
-            // Update existing entry rather than appending
-            val list = _streams.toList()
-            val updatedStream = stream.copy(detectedAt = System.currentTimeMillis())
-            val newList = list.toMutableList()
-            newList[existingIndex] = updatedStream
-            _streams.clear()
-            _streams.addAll(newList)
-            updatedStream
-        } else {
-            _streams.add(stream)
-            stream
+        val current = synchronized(_list) {
+            val copy = _list.toMutableList()
+            val idx = copy.indexOfFirst { it.url == stream.url }
+            if (idx >= 0) copy[idx] = stream.copy(detectedAt = System.currentTimeMillis())
+            else copy.add(stream)
+            // Evict oldest to enforce MAX_STREAMS
+            while (copy.size > MAX_STREAMS) copy.removeAt(0)
+            copy
         }
-
-        // Limit retained stream history
-        val all = _streams.toList()
-        if (all.size > MAX_STREAMS) {
-            _streams.clear()
-            _streams.addAll(all.takeLast(MAX_STREAMS))
-        }
-
-        _state.value = _streams.toList()
+        _state.value = current
     }
 
     fun updateStatus(url: String, status: String, error: String? = null) {
-        val list = _streams.toList()
-        val index = list.indexOfFirst { it.url == url }
-        if (index >= 0) {
-            val updated = list[index].copy(status = status, error = error)
-            _streams.clear()
-            list.forEachIndexed { idx, s ->
-                _streams.add(if (idx == index) updated else s)
-            }
-            _state.value = _streams.toList()
+        val current = synchronized(_list) {
+            val copy = _list.toMutableList()
+            val idx = copy.indexOfFirst { it.url == url }
+            if (idx >= 0) copy[idx] = copy[idx].copy(status = status, error = error)
+            else return  // not found, nothing to update
+            while (copy.size > MAX_STREAMS) copy.removeAt(0)
+            copy
         }
+        _state.value = current
     }
 
     fun clearOld(maxAgeMs: Long = 5 * 60 * 1000L) {
         val now = System.currentTimeMillis()
-        val recent = _streams.filter { now - it.detectedAt < maxAgeMs }
-        _streams.clear()
-        recent.forEach { _streams.add(it) }
+        val recent = synchronized(_list) {
+            _list.filter { now - it.detectedAt < maxAgeMs }.toMutableList()
+        }
+        _list.clear()
+        _list.addAll(recent)
         _state.value = recent
     }
 }
