@@ -14,7 +14,7 @@
     <!-- Connection Status -->
     <div class="status-row">
       <span id="statusIndicator" class="status-dot"></span>
-      <span id="statusText" class="status-text">Checking…</span>
+      <span id="statusText" class="status-text">Connecting…</span>
     </div>
 
     <!-- Server URL & Port (informational) -->
@@ -22,22 +22,19 @@
       <span>Target: <code>http://127.0.0.1:8765</code></span>
     </div>
 
-    <!-- Auth Token Input -->
-    <div class="form-group">
-      <label for="authToken">Auth Token</label>
-      <input
-        type="text"
-        id="authToken"
-        placeholder="Paste token from Android app"
-        autocomplete="off"
-        spellcheck="false"
-      >
+    <!-- Integration Status -->
+    <div class="info-box">
+      <span>Integration: <span id="integrationStatus">Auto-pairing</span></span>
     </div>
 
-    <!-- Buttons -->
-    <div class="button-row">
-      <button id="connectBtn" class="btn btn-primary">Connect</button>
-      <button id="testBtn" class="btn btn-secondary" disabled>Test Message</button>
+    <!-- Detected Stream Count -->
+    <div class="info-box">
+      <span>Detected Streams: <span id="streamCount">0</span></span>
+    </div>
+
+    <!-- Status Details -->
+    <div class="info-box" id="detailsBox" style="display: none;">
+      <span>Server Status: <span id="serverStatus">Unknown</span></span>
     </div>
 
     <!-- Response Area -->

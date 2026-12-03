@@ -11,6 +11,38 @@
     <uses-permission
         android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"
         android:minSdkVersion="34" />
+    <!--
+        Consider FOREGROUND_SERVICE_SPECIAL_USE for Android 15+ (API 36+)
+        when the service needs to persist across restarts with special use approval.
+        For now we use dataSync which is appropriate for localhost-bound servers
+        performing data synchronization with another app on the same device.
+    -->
+
+    <!--
+        Android 15+ (API 34) introduces foreground service time limits.
+        A foreground service will be forcibly stopped after a period of time
+        if it is not in the foreground or linked to a foreground service type
+        that grants special use permissions.
+
+        For a localhost-bound bridge service that needs to persist across
+        service restarts and Android restarts, we evaluate:
+
+        1. FOREGROUND_SERVICE_TYPE_DATA_SYNC: Appropriate for sync-like operations.
+           Suitable for our localhost HTTP bridge.
+
+        2. FOREGROUND_SERVICE_TYPE_LOCATION: Not applicable - we don't need location.
+
+        3. FOREGROUND_SERVICE_TYPE_SPECIAL_USE: Available in Android 15+ (API 36).
+           Requires specialUse attribute in the service declaration and
+           matching declaration in the AndroidManifest.xml application element.
+           This gives the service more background execution time.
+
+        For now we retain dataSync which is the minimum viable approach.
+        If longer persistence is needed, upgrade to SPECIAL_USE with:
+        - android:foregroundServiceType="specialUse" on the service element
+        - android:foregroundServiceCategories="service" on the application element
+        - Add uses-feature declaration if required by Play Policy.
+    -->
 
     <application
         android:name=".BrowserBridgeApp"
@@ -37,6 +69,8 @@
             - dataSync is the appropriate type for a localhost-bound server
               performing data synchronization with another app on the same device.
             - exported=false prevents other apps from starting this service directly.
+            - The service is bound exclusively to 127.0.0.1 so it cannot be
+              accessed by other apps on the device.
         -->
         <service
             android:name=".ServerService"

@@ -15,7 +15,10 @@ const statusText      = document.getElementById('statusText');
 const connectBtn      = document.getElementById('connectBtn');
 const testBtn         = document.getElementById('testBtn');
 const responseArea    = document.getElementById('responseArea');
-const authTokenInput  = document.getElementById('authToken');
+const integrationStatus = document.getElementById('integrationStatus');
+const streamCount     = document.getElementById('streamCount');
+const serverStatus    = document.getElementById('serverStatus');
+const detailsBox      = document.getElementById('detailsBox');
 
 // ── Helpers ───────────────────────────────────────────────────────────────────────
 
@@ -33,11 +36,15 @@ function getStoredToken() {
 
 /** Persist an auth token. */
 function setStoredToken(token) {
-  const storage = typeof chrome !== 'undefined' ? chrome.storage : null;
-  if (storage && storage.local) {
-    storage.local.set({ [AUTH_KEY]: token });
-  }
-  localStorage.setItem(AUTH_KEY, token);
+  return new Promise(resolve => {
+    const storage = typeof chrome !== 'undefined' ? chrome.storage : null;
+    if (storage && storage.local) {
+      storage.local.set({ [AUTH_KEY]: token }, () => resolve(token));
+    } else {
+      localStorage.setItem(AUTH_KEY, token);
+      resolve(token);
+    }
+  });
 }
 
 /** Derive the Authorization header value for a given token. */
@@ -45,30 +52,21 @@ function authHeader(token) {
   return token.trim() ? `Bearer ${token.trim()}` : '';
 }
 
-/**
- * Perform a fetch with a timeout.
- * Returns { ok, status, body } where body is already parsed JSON when possible.
- */
-async function fetchWithTimeout(url, options = {}, timeout = TIMEOUT_MS) {
+/** Helper: fetch with timeout and JSON/text response parsing. */
+async function fetchWithTimeout(url, options = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const response = await fetch(url, {
-      ...options,
-      signal: controller.signal,
-      // Browsers normally omit Authorization on cross-origin requests without
-      // CORS exposing it — we include it anyway and rely on the server's
-      // Access-Control-Allow-Headers responding appropriately.
-      credentials: 'omit',
-    });
+    const res = await fetch(url, { ...options, signal: controller.signal });
     clearTimeout(timer);
-
-    const text = await response.text();
-    let json = null;
-    try { json = JSON.parse(text); } catch (_) { /* keep raw text */ }
-
-    return { ok: response.ok, status: response.status, body: json ?? text };
+    const text = await res.text();
+    let body;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = text;
+    }
+    return { ok: res.ok, status: res.status, body };
   } catch (err) {
     clearTimeout(timer);
     throw err;
@@ -79,27 +77,29 @@ async function fetchWithTimeout(url, options = {}, timeout = TIMEOUT_MS) {
 
 function setLoading(loading) {
   statusIndicator.className = 'status-dot' + (loading ? ' loading' : '');
-  statusText.textContent = loading ? 'Connecting…' : 'Disconnected';
+  statusText.textContent = loading ? 'Connecting…' : 'Checking…';
   statusText.style.color = '';
-  connectBtn.disabled = loading;
+  // connectBtn.disabled = loading;  // Removed - auto-connect workflow
   testBtn.disabled = loading;
 }
 
-function setConnected(token) {
+function setConnected() {
   statusIndicator.className = 'status-dot connected';
   statusText.textContent = 'Connected';
   statusText.style.color = 'var(--color-success)';
-  connectBtn.disabled = true;
+  // connectBtn.disabled = true;  // Removed - auto-connect workflow
   testBtn.disabled = false;
-  if (token) authTokenInput.value = token;
+  detailsBox.style.display = 'block';
+  showResponse('Integration active - HLS detection running.', 'success');
 }
 
 function setDisconnected(msg) {
   statusIndicator.className = 'status-dot disconnected';
   statusText.textContent = 'Disconnected';
   statusText.style.color = 'var(--color-error)';
-  connectBtn.disabled = false;
+  // connectBtn.disabled = false;  // Removed - auto-connect workflow
   testBtn.disabled = true;
+  detailsBox.style.display = 'none';
   showResponse(msg || 'Android app is not running or unreachable.', 'error');
 }
 
@@ -118,10 +118,9 @@ async function checkHealth() {
   try {
     const { ok, status, body } = await fetchWithTimeout(HEALTH_URL);
     if (ok) {
-      // Extract token from response if present
-      const token = (body && body.authToken) ? body.authToken : authTokenInput.value.trim();
-      setConnected(token);
-      if (token) setStoredToken(token);
+      // Server is running - show status
+      setConnected();
+      showIntegrationStatus(body);
       showResponse(JSON.stringify(body, null, 2), 'success');
     } else {
       setDisconnected(`Server returned HTTP ${status}`);
@@ -131,7 +130,7 @@ async function checkHealth() {
     if (err.name === 'AbortError') {
       msg += ' Timed out after 5 s — Android app may not be running.';
     } else if (err.message.includes('fetch') || err.name === 'TypeError') {
-      msg += ' Network error — check that the Android app\'s server is active and that Firefox has local-network access enabled (Settings → Site settings → Local network).';
+      msg += ' Network error — ensure Firefox has local-network access enabled.';
     } else {
       msg += ` ${err.message}`;
     }
@@ -141,29 +140,57 @@ async function checkHealth() {
   }
 }
 
+/** Show integration status details. */
+function showIntegrationStatus(serverInfo) {
+  if (!serverInfo) return;
+
+  // Update server status
+  serverStatus.textContent = serverInfo.status || 'unknown';
+
+  // Update integration status (show auto-pairing status)
+  integrationStatus.textContent = 'Auto-pairing';
+
+  // Update stream count from background script
+  updateStreamCount();
+}
+
+/** Update the detected stream count. */
+async function updateStreamCount() {
+  try {
+    // Try to get stream count from the bridge
+    const { ok, body } = await fetchWithTimeout(`${STATUS_URL}`, { credentials: 'omit' });
+    if (ok && body) {
+      const count = body.detectedStreams ? body.detectedStreams.length : 0;
+      streamCount.textContent = count;
+    } else {
+      streamCount.textContent = '0';
+    }
+  } catch (e) {
+    streamCount.textContent = '0';
+  }
+}
+
 /** Send a test message to POST /message. */
 async function sendTestMessage() {
-  const token = authTokenInput.value.trim();
-  if (!token) {
-    showResponse('Please enter the auth token shown in the Android app.', 'error');
-    return;
-  }
-
-  setStoredToken(token);
-  showResponse('Sending…', 'loading');
-
-  const payload = {
-    type: 'test_message',
-    id: `msg_${Date.now()}`,
-    timestamp: Date.now(),
-    payload: { message: 'Hello from Firefox Android' },
-  };
+  showResponse('Sending test message...', 'info');
 
   try {
+    const token = await getStoredToken();
+    const headers = { 'Content-Type': 'application/json' };
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
     const { ok, status, body } = await fetchWithTimeout(MESSAGE_URL, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': authHeader(token) },
-      body: JSON.stringify(payload),
+      headers,
+      body: JSON.stringify({
+        id: `test_${Date.now()}`,
+        type: 'test',
+        timestamp: Date.now(),
+        payload: { message: 'Test ping from extension' }
+      }),
+      credentials: 'omit',
     });
 
     if (ok) {
@@ -174,8 +201,10 @@ async function sendTestMessage() {
   } catch (err) {
     let msg = 'Request failed.';
     if (err.name === 'AbortError') msg += ' Timed out.';
-    else if (err.message.includes('Failed to fetch')) {
-      msg += ' CORS or network error — ensure the Android app is running and Firefox has local-network permission.';
+    else if (err.message && err.message.includes('Failed to fetch')) {
+      msg += ' CORS or network error — ensure the Android app is running.';
+    } else {
+      msg += ` ${err.message || err}`;
     }
     showResponse(msg, 'error');
   }
@@ -184,14 +213,10 @@ async function sendTestMessage() {
 // ── Init ──────────────────────────────────────────────────────────────────────────
 
 document.addEventListener('DOMContentLoaded', async () => {
-  const savedToken = await getStoredToken();
-  if (savedToken) authTokenInput.value = savedToken;
-
-  connectBtn.addEventListener('click', checkHealth);
-  testBtn.addEventListener('click', sendTestMessage);
-
-  // Auto-connect on load if we have a stored token
-  if (savedToken) {
-    await checkHealth();
+  if (testBtn) {
+    testBtn.addEventListener('click', sendTestMessage);
   }
+
+  // Auto-connect on load - no manual token entry needed
+  await checkHealth();
 });

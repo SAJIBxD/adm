@@ -272,7 +272,6 @@ fun BridgeApp() {
                         intent.action = ServerService.ACTION_STOP_SERVER
                         context.startService(intent)
                         isRunning = false
-                        authToken = ""
                         message = "Server stopped"
                     } catch (e: Exception) {
                         message = "Error stopping: ${e.message}"
@@ -308,17 +307,17 @@ fun BridgeApp() {
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(text = message, style = MaterialTheme.typography.bodyMedium)
-                if (isRunning && authToken.isNotEmpty()) {
+                if (isRunning) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Auth Token:\n$authToken",
+                        text = "Integration active - HTTP server running on 127.0.0.1:8765",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Use this token in Firefox extension popup.\n" +
-                            "Test: GET http://127.0.0.1:8765/health",
+                        text = "Browser Bridge is auto-paired with the Firefox extension.\n" +
+                            "Auth is managed automatically via bootstrap mechanism.",
                         style = MaterialTheme.typography.labelSmall
                     )
                     Spacer(modifier = Modifier.height(16.dp))

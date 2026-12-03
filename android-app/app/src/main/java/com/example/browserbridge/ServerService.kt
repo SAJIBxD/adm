@@ -1,26 +1,26 @@
 package com.example.browserbridge
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.ServiceConnection
-import android.os.Binder
+import android.content.SharedPreferences
 import android.os.Build
+import android.os.Binder
 import android.os.IBinder
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
+import androidx.localbroadcastmanager.content.LocalBroadcastManager
+import fi.iki.elonen.NanoHTTPD
+import org.json.JSONObject
+import java.util.UUID
 
 /**
- * Foreground service that hosts the HTTP server so it keeps running
- * when the app UI is closed or minimized.
- *
- * All HTTP server creation and lifecycle management lives here.
- * Clients (MainActivity) bind via the local Binder to start/stop the server.
+ * Android Service that hosts the NanoHTTPD server for the Browser Bridge.
+ * - Bound exclusively to 127.0.0.1:8765
+ * - Foreground service with dataSync type (API 34+) for persistence
+ * - Handles pairing flow with Firefox Android extension
+ * - Provides accessor methods for auth token and server port
  */
 class ServerService : Service() {
 
@@ -30,6 +30,10 @@ class ServerService : Service() {
         const val TAG = "BrowserBridge"
         const val ACTION_START_SERVER = "com.example.browserbridge.action.START_SERVER"
         const val ACTION_STOP_SERVER = "com.example.browserbridge.action.STOP_SERVER"
+        const val ACTION_PAIRING_REQUEST = "com.example.browserbridge.action.PAIRING_REQUEST"
+        const val ACTION_PAIRING_RESULT = "com.example.browserbridge.action.PAIRING_RESULT"
+        const val EXTRA_CREDENTIAL = "com.example.browserbridge.extra.CREDENTIAL"
+        const val EXTRA_PAIRING_NONCE = "com.example.browserbridge.extra.PAIRING_NONCE"
     }
 
     /** Binder for clients to interact with the service. */
@@ -42,6 +46,12 @@ class ServerService : Service() {
     /** The HTTP server instance, owned entirely by this service. */
     private var httpServer: HttpServer? = null
 
+    /** The pairing nonce, used during initial setup. */
+    private var pairingNonce: String? = null
+
+    /** The stored credential from pairing flow. */
+    private var storedCredential: String = ""
+
     override fun onCreate() {
         super.onCreate()
         android.util.Log.i(TAG, "ServerService onCreate")
@@ -52,14 +62,23 @@ class ServerService : Service() {
         android.util.Log.i(TAG, "ServerService onStartCommand")
         when {
             intent?.action == ACTION_START_SERVER -> {
-                val port = intent.getIntExtra("port", 8765)
+                val port = intent?.getIntExtra("port", 8765) ?: 8765
                 startServer(port)
             }
             intent?.action == ACTION_STOP_SERVER -> {
                 stopServer()
             }
-            else -> {
-                // No explicit action: ensure service stays running (START_STICKY)
+            intent?.action == ACTION_PAIRING_REQUEST -> {
+                // Handle pairing request from extension
+                val credential = intent?.getStringExtra(EXTRA_CREDENTIAL)
+                if (credential != null) {
+                    storeProvisionedCredential(credential)
+                    // Notify extension via local broadcast
+                    val broadcast = Intent(ACTION_PAIRING_RESULT).apply {
+                        putExtra(EXTRA_CREDENTIAL, credential)
+                    }
+                    LocalBroadcastManager.getInstance(this).sendBroadcast(broadcast)
+                }
             }
         }
         return START_STICKY
@@ -85,23 +104,22 @@ class ServerService : Service() {
     fun startServer(port: Int = 8765): String {
         if (httpServer != null && httpServer!!.isRunning) {
             android.util.Log.w(TAG, "Server already running")
-            return httpServer!!.authToken
+            return ""
         }
 
         val server = HttpServer(this, port)
         server.start()
         httpServer = server
 
-        val notification = buildNotification(server.authToken, port)
+        val notification = buildNotification(server.authToken, server.serverPort)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification,
                 android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
-            @Suppress("DEPRECATION")
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        android.util.Log.i(TAG, "Server started on port $port, token=${server.authToken.takeLast(8)}…")
+        android.util.Log.i(TAG, "Server started on port $port")
         return server.authToken
     }
 
@@ -120,12 +138,41 @@ class ServerService : Service() {
     /** Returns true if the server is currently running. */
     fun isServerRunning(): Boolean = httpServer != null && httpServer!!.isRunning
 
-    private fun buildNotification(authToken: String, port: Int): Notification {
-        val intent = Intent(this, MainActivity::class.java).apply {
+    /** Start the pairing flow and return a nonce for the extension. */
+    fun startPairingFlow(): String {
+        pairingNonce = UUID.randomUUID().toString()
+        // Store the nonce in SharedPreferences for extension to retrieve
+        val prefs = getSharedPreferences("browser_bridge_prefs", Context.MODE_PRIVATE)
+        val nonce = pairingNonce!!
+        prefs.edit().putString("pairing_nonce", nonce).apply()
+        return nonce
+    }
+
+    /** Store the credential that the extension obtains after successful pairing. */
+    fun storeProvisionedCredential(credential: String) {
+        // Store credential reference via HttpServer's method
+        httpServer?.credentialStore(credential)
+        // Also update our local store
+        storedCredential = credential
+        android.util.Log.i(TAG, "Credential provisioned via pairing flow")
+    }
+
+    /** Get the current auth token (for UI display). */
+    fun getAuthToken(): String {
+        return if (storedCredential.isNotEmpty()) storedCredential else ""
+    }
+
+    /** Get port from the server. */
+    fun getServerPort(): Int {
+        return httpServer?.serverPort ?: 8765
+    }
+
+    private fun buildNotification(authToken: String, port: Int): android.app.Notification {
+        val intent = Intent(this, android.app.Activity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
-        val pendingIntent = PendingIntent.getActivity(this, 0, intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val pendingIntent = android.app.PendingIntent.getActivity(this, 0, intent,
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT)
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Browser Bridge Active")
@@ -147,7 +194,7 @@ class ServerService : Service() {
         ).apply {
             description = "Keeps the local HTTP server alive"
         }
-        val nm = ContextCompat.getSystemService(this, NotificationManager::class.java)
-        nm?.createNotificationChannel(channel)
+        val nm = getSystemService(NotificationManager::class.java) as NotificationManager
+        nm.createNotificationChannel(channel)
     }
 }

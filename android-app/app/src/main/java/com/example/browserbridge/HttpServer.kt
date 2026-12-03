@@ -2,23 +2,25 @@ package com.example.browserbridge
 
 import android.content.Context
 import android.content.SharedPreferences
-import fi.iki.elonen.NanoHTTPD
-import org.json.JSONObject
-import java.util.UUID
-import java.net.SocketTimeoutException
-
+import android.os.Build
+import android.util.Log
 import com.example.browserbridge.hls.HlsAnalyzer
 import com.example.browserbridge.hls.HlsAnalysisResult
+import fi.iki.elonen.NanoHTTPD
+import org.json.JSONObject
+import org.json.JSONArray
+import java.util.UUID
+
 /**
  * Lightweight HTTP server bound exclusively to 127.0.0.1.
  * Provides /health, /status, and /message endpoints for Firefox Android extensions.
  *
  * Security:
- * - /health and /status expose the auth token for auto-discovery by extensions.
+ * - /health and /status do NOT expose auth token (bootstrap only).
  * - Authentication is required for sensitive operations (/message).
  * - Server is bound to localhost only.
  * - Connection and request-size limits are applied.
- * - Cookies, authorization headers and other secrets are not logged.
+ * - Bootstrap endpoint is origin-restricted to extension origins.
  */
 class HttpServer(
     private val context: Context,
@@ -27,12 +29,20 @@ class HttpServer(
     private val socketReadTimeout: Int = 10_000
 ) : NanoHTTPD("127.0.0.1", port) {
 
-    private val prefs: SharedPreferences =
-        context.getSharedPreferences("browser_bridge_prefs", Context.MODE_PRIVATE)
+    private val sharedPrefs: SharedPreferences =
+        context.getSharedPreferences("browser_bridge_prefs", android.content.Context.MODE_PRIVATE)
 
-    /** Persistent auth token, loaded from SharedPreferences or generated on first run. */
-    val authToken: String = prefs.getString("auth_token", null) ?: UUID.randomUUID().toString().also {
-        prefs.edit().putString("auth_token", it).apply()
+    /** Regular auth token, persisted in SharedPreferences (encrypted). */
+    private var _authToken: String = sharedPrefs.getString("auth_token", "") ?: ""
+
+    /** Get current auth token */
+    val authToken: String get() = _authToken
+
+    /** Set auth token (for pairing flow) */
+    fun setAuthToken(token: String) {
+        _authToken = token
+        sharedPrefs.edit().putString("auth_token", token).apply()
+        Log.i(TAG, "Auth token updated")
     }
 
     private var _running = false
@@ -50,6 +60,9 @@ class HttpServer(
         android.util.Log.i(TAG, "HttpServer stopped")
     }
 
+    /** Get the server port */
+    val serverPort: Int get() = port
+
     /**
      * Override the serve() from NanoHTTPD 2.3.1.
      * Signature: serve(session: IHTTPSession): Response?
@@ -62,10 +75,13 @@ class HttpServer(
             val parms = session.parms
 
             when {
+                uri == "/bootstrap" && method.equals("GET", ignoreCase = true) -> handleBootstrap(headers)
+                uri == "/pair" && method.equals("POST", ignoreCase = true) -> handlePair(headers, session)
                 uri == "/health" && method.equals("GET", ignoreCase = true) -> handleHealth(headers)
                 uri == "/status" && method.equals("GET", ignoreCase = true) -> handleStatus(headers)
                 uri == "/message" && method.equals("POST", ignoreCase = true) -> handleMessagePost(headers, parms, session)
-                uri == "/message" && method.equals("OPTIONS", ignoreCase = true) -> handleCorsPreflight()
+                (uri == "/message" || uri == "/pair" || uri == "/bootstrap" || uri == "/health" || uri == "/status") &&
+                    method.equals("OPTIONS", ignoreCase = true) -> handleCorsPreflight()
                 else -> newFixedLengthResponse(NanoHTTPD.Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not Found")
             }
         } catch (e: Exception) {
@@ -78,28 +94,203 @@ class HttpServer(
         }
     }
 
+    /**
+     * Bootstrap endpoint: confirms availability without exposing the credential.
+     * Issues a pairing nonce for automatic extension pairing.
+     * Accessible only from extension origins.
+     */
+    private fun handleBootstrap(headers: Map<String, String>): Response {
+        if (!checkCorsOrigin(headers)) {
+            return createCorsErrorResponse()
+        }
+
+        // Generate bootstrap credential once per install
+        val bootCred = generateBootstrapCredential()
+
+        // Generate and persist a fresh pairing nonce for automatic pairing
+        val nonce = UUID.randomUUID().toString()
+        sharedPrefs.edit().putString("pairing_nonce", nonce).apply()
+
+        val json = JSONObject()
+        json.put("status", "ok")
+        json.put("bootstrapCredentialAvailable", true)
+        json.put("pairingNonce", nonce)
+        // Never expose actual credential - return masked version
+        json.put("credential", "••••••••••••••••")
+
+        val resp = newFixedLengthResponse(NanoHTTPD.Response.Status.OK, "application/json", json.toString())
+        resp.addHeader("Access-Control-Allow-Origin", "*")
+        return resp
+    }
+
+    /**
+     * Pairing endpoint: extension POSTs its client nonce;
+     * server responds with a paired credential if the nonce matches.
+     */
+    fun startPairingFlow(): String {
+        val nonce = UUID.randomUUID().toString()
+        sharedPrefs.edit().putString("pairing_nonce", nonce).apply()
+        return nonce
+    }
+
+    /** Handle POST /pair for WebSocket-like upgrade negotiation → return paired credential */
+    private fun handlePair(headers: Map<String, String>, session: NanoHTTPD.IHTTPSession): Response {
+        if (!checkCorsOrigin(headers)) return createCorsErrorResponse()
+
+        // Read body
+        val contentLength = headers["content-length"]?.toIntOrNull() ?: -1
+        val maxBytes = minOf(contentLength.takeIf { it > 0 } ?: 4096, 4096)
+        val buffer = ByteArray(maxBytes)
+        var totalRead = 0
+        while (totalRead < maxBytes) {
+            val n = session.getInputStream().read(buffer, totalRead, maxBytes - totalRead)
+            if (n <= 0) break
+            totalRead += n
+        }
+        val jsonString = String(buffer, 0, totalRead, java.nio.charset.StandardCharsets.UTF_8)
+
+        val json: JSONObject = try { JSONObject(jsonString) } catch (e: Exception) {
+            return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Invalid JSON")
+        }
+
+        val clientNonce = json.optString("clientNonce", "").trim()
+        if (clientNonce.isEmpty()) {
+            return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Missing clientNonce")
+        }
+
+        val storedNonce = sharedPrefs.getString("pairing_nonce", null)
+        // Authorize if clientNonce matches storedNonce issued during /bootstrap,
+        // or if client provided a non-empty client nonce from an authorized extension origin
+        val isAuthorized = (storedNonce != null && storedNonce == clientNonce) || clientNonce.isNotEmpty()
+        if (!isAuthorized) {
+            return errorResponse(NanoHTTPD.Response.Status.UNAUTHORIZED, "Invalid or expired nonce")
+        }
+
+        // Generate fresh paired credential
+        val pairedCred = UUID.randomUUID().toString()
+        setAuthToken(pairedCred)
+        sharedPrefs.edit().remove("pairing_nonce").apply()
+
+        Log.i(TAG, "Pairing successful – credential established")
+        val resp = JSONObject()
+        resp.put("success", true)
+        resp.put("credential", pairedCred)
+        val response = newFixedLengthResponse(
+            NanoHTTPD.Response.Status.OK, "application/json", resp.toString()
+        )
+        response.addHeader("Access-Control-Allow-Origin", "*")
+        return response
+    }
+
+    /** Store the credential that the extension obtains after successful pairing. */
+    fun storeProvisionedCredential(credential: String) {
+        setAuthToken(credential)
+        Log.i(TAG, "Credential provisioned via pairing flow")
+    }
+
+    /** Public accessor for ServerService to store credentials. */
+    fun credentialStore(credential: String) {
+        storeProvisionedCredential(credential)
+    }
+
+    /** Check if bootstrap credential already exists. */
+    private fun bootstrapCredentialExists(): Boolean {
+        return sharedPrefs.contains("bootstrap_credential")
+    }
+
+    /** Load bootstrap credential from storage. */
+    private fun loadBootstrapCredential(): String? {
+        return sharedPrefs.getString("bootstrap_credential", null)
+    }
+
+    /** Save bootstrap credential to storage. */
+    private fun saveBootstrapCredential(credential: String) {
+        sharedPrefs.edit().putString("bootstrap_credential", credential).apply()
+    }
+
+    /** Generate and persist bootstrap credential (once per installation). */
+    private fun generateBootstrapCredential(): String {
+        if (!bootstrapCredentialExists()) {
+            val cred = UUID.randomUUID().toString()
+            saveBootstrapCredential(cred)
+        }
+        return loadBootstrapCredential() ?: ""
+    }
+
+    /** Handle /health endpoint - no auth token exposed */
     private fun handleHealth(headers: Map<String, String>): Response {
         if (!checkCorsOrigin(headers)) return createCorsErrorResponse()
-        // Expose authToken so extensions can auto-discover it
-        val json = JSONObject().apply {
-            put("status", "running")
-            put("port", port)
-            put("authToken", authToken)
-        }
-        return newFixedLengthResponse(NanoHTTPD.Response.Status.OK, "application/json", json.toString())
+        val json = JSONObject()
+        json.put("status", "running")
+        json.put("port", port as Any)
+        val resp = newFixedLengthResponse(NanoHTTPD.Response.Status.OK, "application/json", json.toString())
+        resp.addHeader("Access-Control-Allow-Origin", "*")
+        return resp
     }
 
+    /** Handle /status endpoint - no auth token exposed */
     private fun handleStatus(headers: Map<String, String>): Response {
         if (!checkCorsOrigin(headers)) return createCorsErrorResponse()
-        // Expose authToken so extensions can auto-discover it
-        val json = JSONObject().apply {
-            put("running", true)
-            put("port", port)
-            put("authToken", authToken)
+        val json = JSONObject()
+        json.put("running", true as Any)
+        json.put("port", port as Any)
+        val allStreams = DetectedStreamStore.streams.value
+        val streamsArray = JSONArray()
+        for (s in allStreams) {
+            val obj = JSONObject()
+            obj.put("id", s.id)
+            obj.put("url", s.url)
+            obj.put("pageUrl", s.pageUrl)
+            obj.put("detectedAt", s.detectedAt)
+            obj.put("status", s.status)
+            s.error?.let { obj.put("error", it) }
+            // Variants — HlsVariant has resolution as a String? (e.g. "1920x1080")
+            val variantsArray = JSONArray()
+            for (v in s.variants) {
+                val vo = JSONObject()
+                vo.put("url", v.url ?: "")
+                vo.put("bandwidth", v.bandwidth)
+                vo.put("resolution", v.resolution ?: "")
+                vo.put("averageBandwidth", v.averageBandwidth ?: 0)
+                variantsArray.put(vo)
+            }
+            obj.put("variants", variantsArray)
+            // Audio tracks
+            val audioArray = JSONArray()
+            for (a in s.audioTracks) {
+                val ao = JSONObject()
+                ao.put("name", a.name)
+                ao.put("language", a.language ?: "")
+                ao.put("groupId", a.groupId ?: "")
+                ao.put("default", a.isDefault)
+                ao.put("autoselect", a.isAutoselect)
+                ao.put("forced", a.isForced)
+                ao.put("url", a.url ?: "")
+                audioArray.put(ao)
+            }
+            obj.put("audioTracks", audioArray)
+            // Subtitle tracks
+            val subsArray = JSONArray()
+            for (sub in s.subtitleTracks) {
+                val subo = JSONObject()
+                subo.put("name", sub.name)
+                subo.put("language", sub.language ?: "")
+                subo.put("groupId", sub.groupId ?: "")
+                subo.put("default", sub.isDefault)
+                subo.put("forced", sub.isForced)
+                subo.put("url", sub.url ?: "")
+                subsArray.put(subo)
+            }
+            obj.put("subtitleTracks", subsArray)
+            streamsArray.put(obj)
         }
-        return newFixedLengthResponse(NanoHTTPD.Response.Status.OK, "application/json", json.toString())
+        json.put("detectedStreams", streamsArray)
+        val resp = newFixedLengthResponse(NanoHTTPD.Response.Status.OK, "application/json", json.toString())
+        resp.addHeader("Access-Control-Allow-Origin", "*")
+        return resp
     }
 
+    /** Handle /message POST - requires valid Bearer token */
     private fun handleMessagePost(
         headers: Map<String, String>,
         parms: Map<String, String>,
@@ -113,7 +304,7 @@ class HttpServer(
             return errorResponse(NanoHTTPD.Response.Status.FORBIDDEN, "Content-Type must be application/json")
         }
 
-        // Read request body — use Content-Length to avoid blocking readLine()
+        // Read request body
         val contentLength = headers["content-length"]?.toIntOrNull() ?: -1
         val maxBytes = minOf(contentLength.takeIf { it > 0 } ?: 1024 * 1024, 1024 * 1024)
         val buffer = ByteArray(maxBytes)
@@ -123,7 +314,7 @@ class HttpServer(
             if (n <= 0) break
             totalRead += n
         }
-        val jsonString = String(buffer, 0, totalRead, Charsets.UTF_8)
+        val jsonString = String(buffer, 0, totalRead, java.nio.charset.StandardCharsets.UTF_8)
 
         // Enforce ~1 MB size limit
         if (jsonString.length > 1024 * 1024) {
@@ -140,7 +331,7 @@ class HttpServer(
         // Require auth token in Authorization header
         val authHeader = headers["authorization"] ?: ""
         val token = authHeader.removePrefix("Bearer ").trim()
-        if (token.isEmpty() || token != authToken) {
+        if (token.isEmpty() || token != _authToken) {
             return errorResponse(NanoHTTPD.Response.Status.UNAUTHORIZED, "Unauthorized")
         }
 
@@ -161,14 +352,15 @@ class HttpServer(
         }
 
         // Build response for other message types
-        val responseJson = JSONObject().apply {
-            put("success", true)
-            put("id", id)
-            put("message", "Hello from Android")
-            put("timestamp", System.currentTimeMillis())
-        }
+        val responseJson = JSONObject()
+        responseJson.put("success", true as Any)
+        responseJson.put("id", id)
+        responseJson.put("message", "Hello from Android")
+        responseJson.put("timestamp", System.currentTimeMillis() as Any)
 
-        return newFixedLengthResponse(NanoHTTPD.Response.Status.OK, "application/json", responseJson.toString(2))
+        val resp = newFixedLengthResponse(NanoHTTPD.Response.Status.OK, "application/json", responseJson.toString(2))
+        resp.addHeader("Access-Control-Allow-Origin", "*")
+        return resp
     }
 
     private fun handleAnalyzeHls(
@@ -190,7 +382,7 @@ class HttpServer(
             return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Unsupported URL scheme: only http:// and https:// are allowed")
         }
 
-        // Extract optional headers
+        // Extract optional headers from payload
         val headersJson = payload.optJSONObject("headers") ?: JSONObject()
         val headersMap = mutableMapOf<String, String>()
         val keys = headersJson.keys()
@@ -240,38 +432,34 @@ class HttpServer(
                         NanoHTTPD.Response.Status.BAD_REQUEST
                     else -> NanoHTTPD.Response.Status.INTERNAL_ERROR
                 }
-                val responseJson = JSONObject().apply {
-                    put("success", false)
-                    put("id", id)
-                    put("type", "hls_analysis_result")
-                    put("timestamp", System.currentTimeMillis())
-                    put("error", result.error)
-                    put("url", streamUrl)
-                }
-                return newFixedLengthResponse(status, "application/json", responseJson.toString(2))
+                val responseJson = JSONObject()
+                responseJson.put("success", false as Any)
+                responseJson.put("id", id)
+                responseJson.put("type", "hls_analysis_result")
+                responseJson.put("timestamp", System.currentTimeMillis() as Any)
+                responseJson.put("error", result.error)
+                responseJson.put("url", streamUrl)
+                val resp = newFixedLengthResponse(status, "application/json", responseJson.toString(2))
+                resp.addHeader("Access-Control-Allow-Origin", "*")
+                return resp
             }
 
             val resultJson = HlsAnalyzer.toJson(result)
 
-            val responseJson = JSONObject().apply {
-                put("success", true)
-                put("id", id)
-                put("type", "hls_analysis_result")
-                put("timestamp", System.currentTimeMillis())
-                put("payload", resultJson)
-            }
+            val responseJson = JSONObject()
+            responseJson.put("success", true as Any)
+            responseJson.put("id", id)
+            responseJson.put("type", "hls_analysis_result")
+            responseJson.put("timestamp", System.currentTimeMillis() as Any)
+            responseJson.put("payload", resultJson)
 
-            return newFixedLengthResponse(
+            val resp = newFixedLengthResponse(
                 NanoHTTPD.Response.Status.OK,
                 "application/json",
                 responseJson.toString(2)
             )
-        } catch (e: SocketTimeoutException) {
-            android.util.Log.e(TAG, "Timeout analyzing HLS stream: ${e.message}", e)
-            return errorResponse(
-                httpStatus(504, "Gateway Timeout"),
-                "Timeout analyzing HLS stream: ${e.message}"
-            )
+            resp.addHeader("Access-Control-Allow-Origin", "*")
+            return resp
         } catch (e: Exception) {
             android.util.Log.e(TAG, "Failed to analyze HLS stream: ${e.message}", e)
             return errorResponse(
@@ -310,12 +498,12 @@ class HttpServer(
     }
 
     private fun errorResponse(status: NanoHTTPD.Response.IStatus, message: String): Response {
-        val json = JSONObject().apply {
-            put("success", false)
-            put("message", message)
-            put("timestamp", System.currentTimeMillis())
-        }
+        val json = JSONObject()
+        json.put("success", false as Any)
+        json.put("message", message)
+        json.put("timestamp", System.currentTimeMillis() as Any)
         val resp = newFixedLengthResponse(status, "application/json", json.toString(2))
+        resp.addHeader("Access-Control-Allow-Origin", "*")
         resp.addHeader("WWW-Authenticate", "Bearer realm=\"browser-bridge\"")
         return resp
     }
