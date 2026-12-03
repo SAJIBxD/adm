@@ -10,6 +10,9 @@ import fi.iki.elonen.NanoHTTPD
 import org.json.JSONObject
 import org.json.JSONArray
 import java.util.UUID
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.NetworkInterface
 
 /**
  * Lightweight HTTP server bound exclusively to 127.0.0.1.
@@ -27,7 +30,7 @@ class HttpServer(
     private val port: Int = 8765,
     /** Socket read timeout in milliseconds (default 10s). */
     private val socketReadTimeout: Int = 10_000
-) : NanoHTTPD("127.0.0.1", port) {
+) : NanoHTTPD("0.0.0.0", port) {
 
     private val sharedPrefs: SharedPreferences =
         context.getSharedPreferences("browser_bridge_prefs", android.content.Context.MODE_PRIVATE)
@@ -51,7 +54,7 @@ class HttpServer(
     override fun start() {
         super.start(socketReadTimeout)
         _running = true
-        android.util.Log.i(TAG, "HttpServer started on 127.0.0.1:$port")
+        android.util.Log.i(TAG, "HttpServer started on 0.0.0.0:$port (LAN: ${getLocalIpAddress()})")
     }
 
     override fun stop() {
@@ -80,7 +83,8 @@ class HttpServer(
                 uri == "/health" && method.equals("GET", ignoreCase = true) -> handleHealth(headers)
                 uri == "/status" && method.equals("GET", ignoreCase = true) -> handleStatus(headers)
                 uri == "/message" && method.equals("POST", ignoreCase = true) -> handleMessagePost(headers, parms, session)
-                (uri == "/message" || uri == "/pair" || uri == "/bootstrap" || uri == "/health" || uri == "/status") &&
+                uri == "/server-ip" && method.equals("GET", ignoreCase = true) -> handleServerIp()
+                (uri == "/message" || uri == "/pair" || uri == "/bootstrap" || uri == "/health" || uri == "/status" || uri == "/server-ip") &&
                     method.equals("OPTIONS", ignoreCase = true) -> handleCorsPreflight()
                 else -> newFixedLengthResponse(NanoHTTPD.Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not Found")
             }
@@ -513,6 +517,39 @@ class HttpServer(
             override fun getRequestStatus(): Int = code
             override fun getDescription(): String = description
         }
+
+    /** Return this device's local WiFi IP address, or "127.0.0.1" as fallback. */
+    private fun getLocalIpAddress(): String {
+        return try {
+            NetworkInterface.getNetworkInterfaces()
+                ?.asSequence()
+                ?.filter { it.isUp && !it.isLoopback }
+                ?.flatMap { it.inetAddresses.asSequence() }
+                ?.firstOrNull { addr ->
+                    addr is Inet4Address &&
+                        !addr.isLoopbackAddress &&
+                        !addr.isLinkLocalAddress &&
+                        !addr.isMulticastAddress
+                }
+                ?.hostAddress ?: "127.0.0.1"
+        } catch (_: Exception) { "127.0.0.1" }
+    }
+
+    /** Return this device's LAN IP so the extension can connect via the network interface. */
+    private fun handleServerIp(): Response {
+        val ip = getLocalIpAddress()
+        val json = JSONObject().apply {
+            put("localIP", ip)
+            put("port", port)
+            put("baseUrl", "http://$ip:$port")
+            put("localhostUrl", "http://127.0.0.1:$port")
+        }
+        return newFixedLengthResponse(
+            NanoHTTPD.Response.Status.OK, "application/json", json.toString()
+        ).also { resp ->
+            resp.addHeader("Access-Control-Allow-Origin", "*")
+        }
+    }
 
     companion object {
         const val TAG = "BrowserBridge"
