@@ -34,6 +34,8 @@ class ServerService : Service() {
         const val ACTION_PAIRING_RESULT = "com.example.browserbridge.action.PAIRING_RESULT"
         const val EXTRA_CREDENTIAL = "com.example.browserbridge.extra.CREDENTIAL"
         const val EXTRA_PAIRING_NONCE = "com.example.browserbridge.extra.PAIRING_NONCE"
+        const val ACTION_PAIRING_APPROVE = "com.example.browserbridge.action.PAIRING_APPROVE"
+        const val ACTION_PAIRING_REJECT = "com.example.browserbridge.action.PAIRING_REJECT"
     }
 
     /** Binder for clients to interact with the service. */
@@ -45,9 +47,6 @@ class ServerService : Service() {
 
     /** The HTTP server instance, owned entirely by this service. */
     private var httpServer: HttpServer? = null
-
-    /** The pairing nonce, used during initial setup. */
-    private var pairingNonce: String? = null
 
     /** The stored credential from pairing flow. */
     private var storedCredential: String = ""
@@ -69,16 +68,32 @@ class ServerService : Service() {
                 stopServer()
             }
             intent?.action == ACTION_PAIRING_REQUEST -> {
-                // Handle pairing request from extension
-                val credential = intent?.getStringExtra(EXTRA_CREDENTIAL)
-                if (credential != null) {
-                    storeProvisionedCredential(credential)
-                    // Notify extension via local broadcast
-                    val broadcast = Intent(ACTION_PAIRING_RESULT).apply {
-                        putExtra(EXTRA_CREDENTIAL, credential)
+                // New pairing request — show approval notification
+                val nonce = intent?.getStringExtra(EXTRA_PAIRING_NONCE)
+                if (nonce != null) {
+                    showPairingNotification(nonce)
+                } else {
+                    // Legacy path: direct credential provision
+                    val credential = intent?.getStringExtra(EXTRA_CREDENTIAL)
+                    if (credential != null) {
+                        storeProvisionedCredential(credential)
+                        val broadcast = Intent(ACTION_PAIRING_RESULT).apply {
+                            putExtra(EXTRA_CREDENTIAL, credential)
+                        }
+                        LocalBroadcastManager.getInstance(this).sendBroadcast(broadcast)
                     }
-                    LocalBroadcastManager.getInstance(this).sendBroadcast(broadcast)
                 }
+            }
+            intent?.action == ACTION_PAIRING_APPROVE -> {
+                val nonce = intent.getStringExtra(EXTRA_PAIRING_NONCE)
+                if (nonce != null) {
+                    httpServer?.approvePairingNonce(nonce)
+                    android.util.Log.i(TAG, "Pairing approved for nonce: $nonce")
+                }
+            }
+            intent?.action == ACTION_PAIRING_REJECT -> {
+                httpServer?.invalidatePairingNonce()
+                android.util.Log.i(TAG, "Pairing rejected")
             }
         }
         return START_STICKY
@@ -138,17 +153,9 @@ class ServerService : Service() {
     /** Returns true if the server is currently running. */
     fun isServerRunning(): Boolean = httpServer != null && httpServer!!.isRunning
 
-    /** Start the pairing flow and return a nonce for the extension. */
+    /** Start the pairing flow by delegating to the server's PairingManager. */
     fun startPairingFlow(): String {
-        pairingNonce = UUID.randomUUID().toString()
-        val prefs = getSharedPreferences("browser_bridge_prefs", Context.MODE_PRIVATE)
-        val nonce = pairingNonce!!
-        val now = System.currentTimeMillis()
-        prefs.edit()
-            .putString("pairing_nonce", nonce)
-            .putLong("pairing_nonce_time", now)
-            .apply()
-        return nonce
+        return httpServer?.generatePairingNonce() ?: UUID.randomUUID().toString()
     }
 
     /** Store the credential that the extension obtains after successful pairing. */
@@ -186,6 +193,45 @@ class ServerService : Service() {
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
+    }
+
+    /** Show a pairing approval notification with approve/reject action buttons. */
+    fun showPairingNotification(nonce: String) {
+        // Approve action
+        val approveIntent = Intent(ACTION_PAIRING_APPROVE).apply {
+            putExtra(EXTRA_PAIRING_NONCE, nonce)
+        }
+        val approvePendingIntent = android.app.PendingIntent.getBroadcast(
+            this,
+            nonce.hashCode(),
+            approveIntent,
+            android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+
+        // Reject action
+        val rejectIntent = Intent(ACTION_PAIRING_REJECT).apply {
+            putExtra(EXTRA_PAIRING_NONCE, nonce)
+        }
+        val rejectPendingIntent = android.app.PendingIntent.getBroadcast(
+            this,
+            (nonce.hashCode() + 1),
+            rejectIntent,
+            android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Browser Bridge — Pairing Request")
+            .setContentText("A Firefox extension is requesting access. Tap to approve or reject.")
+            .setSmallIcon(android.R.drawable.ic_menu_agenda)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(false)
+            .addAction(android.R.drawable.ic_menu_compass, "Approve", approvePendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Reject", rejectPendingIntent)
+            .build()
+
+        val nm = getSystemService(NotificationManager::class.java) as NotificationManager
+        nm.notify(NOTIFICATION_ID + 1, notification)
+        android.util.Log.i(TAG, "Pairing notification shown for nonce: $nonce")
     }
 
     private fun createNotificationChannel() {

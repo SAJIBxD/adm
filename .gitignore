@@ -30,3 +30,10 @@ local.properties
 # Logs
 *.log
 logs/
+
+# JVM heap dumps
+*.hprof
+
+# web-ext build artifacts
+firefox-extension/web-ext-artifacts/
+firefox-extension/.web-ext/

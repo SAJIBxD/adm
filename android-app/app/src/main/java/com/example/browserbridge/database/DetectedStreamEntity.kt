@@ -5,6 +5,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Delete
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
@@ -14,8 +15,15 @@ import kotlinx.coroutines.flow.Flow
 
 /**
  * Room entity for persisting detected streams.
+ *
+ * The [url] column has a unique constraint ([@Index(unique = true)]).
+ * Because the DAO uses [OnConflictStrategy.REPLACE], detecting the same
+ * URL again overwrites the previous row rather than inserting a duplicate.
  */
-@Entity(tableName = "detected_streams")
+@Entity(
+    tableName = "detected_streams",
+    indices = [Index(value = ["url"], unique = true)]
+)
 data class DetectedStreamEntity(
     @PrimaryKey val id: String,
     @ColumnInfo(name = "url") val url: String,
@@ -23,12 +31,9 @@ data class DetectedStreamEntity(
     @ColumnInfo(name = "detected_at") val detectedAt: Long,
     @ColumnInfo(name = "status") val status: String,
     @ColumnInfo(name = "error") val error: String? = null,
-    /** JSON-encoded list of HlsVariant objects. */
-    @ColumnInfo(name = "variants_json") val variantsJson: String = "[]",
-    /** JSON-encoded list of HlsAudioTrack objects. */
-    @ColumnInfo(name = "audio_tracks_json") val audioTracksJson: String = "[]",
-    /** JSON-encoded list of HlsSubtitleTrack objects. */
-    @ColumnInfo(name = "subtitle_tracks_json") val subtitleTracksJson: String = "[]"
+    @ColumnInfo(name = "variants_json") val variantsJson: String = "",
+    @ColumnInfo(name = "audio_tracks_json") val audioTracksJson: String = "",
+    @ColumnInfo(name = "subtitle_tracks_json") val subtitleTracksJson: String = ""
 )
 
 @Dao

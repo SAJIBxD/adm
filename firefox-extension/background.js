@@ -5,7 +5,6 @@ const BRIDGE_BASE_URL = 'http://127.0.0.1:8765';
 let _activeBaseUrl = BRIDGE_BASE_URL;
 const AUTH_KEY = 'bb_auth_token';
 const BOOTSTRAP_PATH = '/bootstrap';
-const PAIRING_PATH = '/message';
 const DETECTION_THROTTLE_MS = 3000;
 const REQUEST_TIMEOUT_MS = 5000;
 const MAX_RECONNECT_ATTEMPTS = 10;
@@ -23,14 +22,25 @@ let authToken = '';
 let pairingNonce = '';
 /** url → timestamp of last notification */
 const recentlyDetected = new Map();
-/** Recently detected streams — shown in popup, kept for last 60s */
-const lastDetectedStreams = [];
-const STREAM_DISPLAY_TTL_MS = 60_000;
+/** requestId → filtered request headers captured in onBeforeSendHeaders */
+const pendingRequestHeaders = new Map();
+const MAX_PENDING_REQUESTS = 500;
 // Track connection state
 let isConnected = false;
 let reconnectAttempts = 0;
-// Background script lifecycle tracking
-let lastSuspensionTime = 0;
+/** Stream entry TTL for popup display (60 s) — longer than throttle window */
+const STREAM_DISPLAY_TTL_MS = 60_000;
+/** Recently detected streams for popup display — kept for STREAM_DISPLAY_TTL_MS */
+const displayedStreams = [];
+
+// ── Safe headers to forward (exclude Authorization, Cookie, credentials) ──────────
+const SAFE_REQUEST_HEADERS = new Set([
+  'user-agent',
+  'referer',
+  'accept',
+  'accept-language',
+  'origin',
+]);
 
 // ── Helpers ───────────────────────────────────────────────────────────────────────
 
@@ -111,6 +121,35 @@ async function getFromBridge(path) {
   }
 }
 
+/** Send POST to Android server with Bearer auth and JSON body. Returns {ok, status?, error?}. */
+async function postToBridge(data) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${_activeBaseUrl}/message`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${authToken}`,
+      },
+      body: JSON.stringify(data),
+      signal: controller.signal,
+      credentials: 'omit',
+    });
+    clearTimeout(timer);
+    const text = await response.text();
+    try {
+      return { ok: response.ok, status: response.status, body: JSON.parse(text) };
+    } catch {
+      return { ok: response.ok, status: response.status, body: text };
+    }
+  } catch (err) {
+    clearTimeout(timer);
+    console.error('[HLS Bridge] POST failed:', err.message);
+    return { ok: false, error: err.message };
+  }
+}
+
 /** Check if a request looks like an HLS stream. */
 function isHlsRequest(detail) {
   return detectHlsStream(detail) !== null;
@@ -119,7 +158,7 @@ function isHlsRequest(detail) {
 /** Try to extract the stream URL from a response or request. */
 function detectHlsStream(detail) {
   const url = detail.url || '';
-  // Guard against bridge traffic on either localhost or LAN URL
+  // Guard against bridge traffic on localhost only
   if (!url || url.startsWith(BRIDGE_BASE_URL) || url.startsWith(_activeBaseUrl)) return null;
 
   // Check URL for .m3u8 (matches .m3u8 followed by ?, #, or end of string)
@@ -138,6 +177,18 @@ function detectHlsStream(detail) {
   return null;
 }
 
+/** Keep only useful, non-sensitive request headers. */
+function filterRequestHeaders(headers) {
+  const result = {};
+  for (const h of headers || []) {
+    const lowerName = h.name.toLowerCase();
+    if (SAFE_REQUEST_HEADERS.has(lowerName)) {
+      result[h.name] = h.value;
+    }
+  }
+  return result;
+}
+
 /**
  * Throttle: allow at most one detection per URL within DETECTION_THROTTLE_MS.
  * Returns true if the URL should be reported now.
@@ -154,8 +205,95 @@ function shouldDetect(url) {
   return true;
 }
 
-/** Notify Android about a detected HLS stream — purely local tracking now; no POST needed. */
-function notifyAndroid(detail) {
+/** Remember captured headers keyed by requestId, cap map size. */
+function storeRequestHeaders(requestId, headers) {
+  if (!requestId) return;
+  pendingRequestHeaders.set(requestId, headers);
+  if (pendingRequestHeaders.size > MAX_PENDING_REQUESTS) {
+    const excess = pendingRequestHeaders.size - MAX_PENDING_REQUESTS;
+    let i = 0;
+    for (const key of pendingRequestHeaders.keys()) {
+      if (i++ >= excess) break;
+      pendingRequestHeaders.delete(key);
+    }
+  }
+}
+
+/** Show a native browser notification when an HLS stream is detected. */
+function showDetectionNotification(url, status) {
+  const filename = url.split('/').pop() || url;
+  const options = {
+    type: 'basic',
+    title: 'HLS Stream Detected',
+    message: `${filename}\nStatus: ${status}`,
+    silent: false,
+    requireInteraction: false,
+  };
+  chrome.notifications.create(`notif_${Date.now()}`, options, (notificationId) => {
+    if (chrome.runtime.lastError) {
+      console.warn('[HLS Bridge] Notification creation failed:', chrome.runtime.lastError.message);
+    } else {
+      console.log('[HLS Bridge] Notification shown:', notificationId);
+    }
+  });
+}
+
+/**
+ * Send an analyze_hls request to Android and record the result for the popup.
+ * Shared by webRequest-driven detection and content-script captured URLs.
+ * Returns true when Android accepted the request.
+ */
+async function reportHlsUrl(url, payloadExtras) {
+  if (!authToken) {
+    // Try to auto-discover and obtain auth token before sending
+    const connected = await autoDiscoverAndAuth();
+    if (!connected) {
+      console.warn('[HLS Bridge] No auth token — cannot notify Android');
+      return false;
+    }
+  }
+
+  const message = {
+    id: `hls_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    type: 'analyze_hls',
+    timestamp: Date.now(),
+    payload: {
+      url,
+      pageUrl: payloadExtras.pageUrl || '',
+      referer: payloadExtras.referer || '',
+      headers: payloadExtras.headers || {},
+      detectedBy: payloadExtras.detectedBy || 'unknown',
+    },
+  };
+
+  console.log('[HLS Bridge] Detected HLS stream:', url, '→ analyzing via Android');
+  let result = await postToBridge(message);
+  // If auth failed, re-authenticate and retry once
+  if (!result.ok && (result.status === 401 || result.status === 403)) {
+    console.log('[HLS Bridge] Auth failed, attempting re-authentication...');
+    if (await autoDiscoverAndAuth()) {
+      result = await postToBridge(message);
+    }
+  }
+  if (!result.ok) {
+    console.warn('[HLS Bridge] Failed to notify Android:', result.error || result.status);
+    return false;
+  }
+
+  console.log('[HLS Bridge] Analyze result:', JSON.stringify(result.body));
+  showDetectionNotification(url, result.body?.status || 'analyzing');
+  displayedStreams.push({ url, ts: Date.now() });
+  while (displayedStreams.length > 0 && Date.now() - displayedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
+    displayedStreams.shift();
+  }
+  return true;
+}
+
+/**
+ * Notify Android about a detected HLS stream (webRequest detail).
+ * Posts analyze_hls request to Android server with page context headers.
+ */
+async function notifyAndroid(detail) {
   // Ignore requests directly to the Bridge server to prevent loop
   if (detail.url && (detail.url.startsWith(BRIDGE_BASE_URL) || detail.url.startsWith(_activeBaseUrl))) return;
 
@@ -169,13 +307,16 @@ function notifyAndroid(detail) {
     return;
   }
 
-  console.log('[HLS Bridge] Detected HLS stream:', url);
+  // Headers captured earlier in onBeforeSendHeaders for this requestId.
+  const requestHeaders = pendingRequestHeaders.get(detail.requestId) || {};
+  pendingRequestHeaders.delete(detail.requestId);
 
-  // Track in recent streams list (keep last 60s of entries for popup display)
-  lastDetectedStreams.push({ url, ts: Date.now() });
-  while (lastDetectedStreams.length > 0 && Date.now() - lastDetectedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
-    lastDetectedStreams.shift();
-  }
+  await reportHlsUrl(url, {
+    pageUrl: detail.originUrl || detail.documentUrl || '',
+    referer: requestHeaders.Referer || requestHeaders.referer || '',
+    headers: requestHeaders,
+    detectedBy: streamInfo.reason,
+  });
 }
 
 /**
@@ -363,7 +504,6 @@ function scheduleReconnect() {
   setTimeout(async () => {
     await autoDiscoverAndAuth();
     if (authToken) {
-      // Try to notify about any pending detections
       console.log('[HLS Bridge] Reconnected successfully');
     } else {
       scheduleReconnect(); // Try again
@@ -383,7 +523,17 @@ chrome.webRequest.onBeforeRequest.addListener(
   { urls: ['<all_urls>'], types: HLS_RESOURCE_TYPES }
 );
 
-// Detect from response Content-Type and URL.
+// Capture request headers (User-Agent, Referer, Accept, …) keyed by requestId.
+chrome.webRequest.onBeforeSendHeaders.addListener(
+  (detail) => {
+    if (detail.url && (detail.url.startsWith(BRIDGE_BASE_URL) || detail.url.startsWith(_activeBaseUrl))) return;
+    storeRequestHeaders(detail.requestId, filterRequestHeaders(detail.requestHeaders));
+  },
+  { urls: ['<all_urls>'], types: HLS_RESOURCE_TYPES },
+  ['requestHeaders']
+);
+
+// Detect from response Content-Type and URL, correlating with the captured headers.
 chrome.webRequest.onHeadersReceived.addListener(
   (detail) => {
     if (detail.url && (detail.url.startsWith(BRIDGE_BASE_URL) || detail.url.startsWith(_activeBaseUrl))) return;
@@ -392,6 +542,13 @@ chrome.webRequest.onHeadersReceived.addListener(
   { urls: ['<all_urls>'], types: HLS_RESOURCE_TYPES },
   ['responseHeaders']
 );
+
+// Clean up captured headers when a request completes or errors out.
+function forgetRequest(detail) {
+  pendingRequestHeaders.delete(detail.requestId);
+}
+chrome.webRequest.onCompleted.addListener(forgetRequest, { urls: ['<all_urls>'] });
+chrome.webRequest.onErrorOccurred.addListener(forgetRequest, { urls: ['<all_urls>'] });
 
 // Handle network connectivity changes
 if (typeof window !== 'undefined' && window.addEventListener) {
@@ -452,16 +609,41 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
       return true; // async
     }
 
+    // ── Content-script messages (content.js) ─────────────────────────────────────
+    if (request.type === 'cs_ready') {
+      console.log('[HLS Bridge] Content script ready in tab', sender.tab && sender.tab.id);
+      wrapSend({ ok: true });
+      return false;
+    }
+
+    if (request.type === 'hls_urls_captured') {
+      // URLs intercepted in page context (fetch/XHR) — includes blob-player HLS
+      // segments that webRequest may only see as opaque media requests.
+      const senderUrl = (sender.tab && (sender.tab.url || sender.tab.pendingUrl)) || '';
+      const urls = Array.isArray(request.urls) ? request.urls : [];
+      urls.forEach(u => {
+        if (typeof u !== 'string' || !u) return;
+        if (u.startsWith(BRIDGE_BASE_URL) || u.startsWith(_activeBaseUrl)) return;
+        if (!detectHlsStream({ url: u })) return; // keep only HLS-looking URLs
+        if (!shouldDetect(u)) return;
+        reportHlsUrl(u, {
+          pageUrl: senderUrl,
+          referer: senderUrl,
+          headers: {},
+          detectedBy: 'content-script capture',
+        }).catch(err => console.warn('[HLS Bridge] content-script report failed:', err.message));
+      });
+      return false;
+    }
+
     if (request.type === 'get_stream_count') {
-      // Query all content scripts for their known HLS URLs first.
-      // Falls back to server only when no content scripts respond.
       chrome.tabs.query({}, tabs => {
         const results = [];
         let done = false;
 
         function sendToTab(tabId) {
           chrome.tabs.sendMessage(tabId, { type: 'get_video_urls' }, resp => {
-            if (chrome.runtime.lastError) return; // tab not ready or no CS installed
+            if (chrome.runtime.lastError) return;
             if (resp && Array.isArray(resp.urls)) {
               results.push(...resp.urls);
             }
@@ -497,30 +679,39 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
     }
 
     if (request.type === 'download_hls') {
-      // Open the HLS stream URL directly in a new tab — no POST to Android needed.
+      // Post the HLS URL to Android for analysis/download.
       const url = request.url || '';
       if (!url) {
         wrapSend({ ok: false, error: 'No URL provided' });
         return true;
       }
-      chrome.tabs.create({ url, active: true }, tab => {
-        if (chrome.runtime.lastError) {
-          wrapSend({ ok: false, error: chrome.runtime.lastError.message });
+      // Build message identical to notifyAndroid's structure.
+      const message = {
+        id: `dl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        type: 'analyze_hls',
+        timestamp: Date.now(),
+        payload: { url, detectedBy: 'popup_download' },
+      };
+      postToBridge(message).then(result => {
+        if (result.ok) {
+          wrapSend({ ok: true, body: result.body });
         } else {
-          console.log('[HLS Bridge] Opened stream in new tab:', url);
-          wrapSend({ ok: true });
+          wrapSend({ ok: false, error: result.error || `status ${result.status}` });
         }
+      }).catch(err => {
+        wrapSend({ ok: false, error: err.message });
       });
-      return true;
+      return true; // async
     }
 
     // ── Get recently detected HLS streams for popup display ─────────────────────
     if (request.type === 'get_recent_streams') {
       const now = Date.now();
-      const streams = lastDetectedStreams
-        .filter(s => now - s.ts <= STREAM_DISPLAY_TTL_MS)
-        .map(s => ({ url: s.url, ts: s.ts }));
-      wrapSend({ ok: true, body: { streams } });
+      // Purge stale entries older than STREAM_DISPLAY_TTL_MS
+      while (displayedStreams.length > 0 && now - displayedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
+        displayedStreams.shift();
+      }
+      wrapSend({ ok: true, body: { streams: displayedStreams.map(s => ({ url: s.url, ts: s.ts })) } });
       return true;
     }
 

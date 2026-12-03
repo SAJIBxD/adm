@@ -57,8 +57,8 @@ data class HlsSubtitleTrack(
  * Result of analyzing an HLS manifest.
  */
 data class HlsAnalysisResult(
-    val url: String,
-    val isMasterPlaylist: Boolean,
+    val url: String = "",
+    val isMasterPlaylist: Boolean = false,
     val variants: List<HlsVariant> = emptyList(),
     val audioTracks: List<HlsAudioTrack> = emptyList(),
     val subtitleTracks: List<HlsSubtitleTrack> = emptyList(),

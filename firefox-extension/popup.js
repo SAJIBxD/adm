@@ -114,7 +114,15 @@ function renderStreams(streams) {
 
     const meta = document.createElement('div');
     meta.className = 'stream-meta';
-    meta.innerHTML = `<span class="tag-hls">🍒 HLS</span><span>${fmtTime(s.ts)}</span>`;
+    // Build with textContent/appendChild — innerHTML with interpolated values
+    // triggers UNSAFE_VAR_ASSIGNMENT and risks XSS if a URL contains markup.
+    const tag = document.createElement('span');
+    tag.className = 'tag-hls';
+    tag.textContent = '🍒 HLS';
+    const time = document.createElement('span');
+    time.textContent = fmtTime(s.ts);
+    meta.appendChild(tag);
+    meta.appendChild(time);
 
     info.appendChild(urlEl);
     info.appendChild(meta);

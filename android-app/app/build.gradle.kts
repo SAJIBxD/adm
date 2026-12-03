@@ -53,6 +53,19 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+
+    testOptions {
+        unitTests {
+            // HttpServer logs via android.util.Log; return defaults instead of throwing
+            isReturnDefaultValues = true
+        }
+    }
+}
+
+// HttpURLConnection silently drops restricted headers (Origin, Content-Length)
+// unless this is set; the CORS origin tests need Origin to reach the server.
+tasks.withType<Test>().configureEach {
+    systemProperty("sun.net.http.allowRestrictedHeaders", "true")
 }
 
 dependencies {
@@ -73,6 +86,10 @@ dependencies {
     ksp(libs.room.compiler)
     implementation(libs.room.ktx)
     testImplementation("junit:junit:4.13.2")
+    // Real org.json — shadows the android.jar stub in unit tests. Without it,
+    // isReturnDefaultValues makes JSONObject methods silently return defaults
+    // (HttpServer + tests would parse nothing). Must come before the mockable jar.
+    testImplementation("org.json:json:20231013")
     testImplementation("org.junit.jupiter:junit-jupiter-api:5.9.3")
     testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:5.9.3")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")

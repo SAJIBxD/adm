@@ -67,7 +67,7 @@ Auth via `Authorization: Bearer <token>` header.
 | Method | Path        | Auth Required | Description                  |
 |--------|-------------|---------------|------------------------------|
 | GET    | /health     | No            | Server status & port         |
-| GET    | /status     | No            | Running flag                 |
+| GET    | /status     | Yes (Bearer)  | Paired state & stream count  |
 | GET    | /bootstrap  | No            | Issue pairing nonce (CORS restricted) |
 | POST   | /pair       | No            | Exchange nonce for credential |
 | POST   | /message    | Yes (Bearer)  | Receive message, return reply|
@@ -77,7 +77,7 @@ All responses are JSON with `Content-Type: application/json` and appropriate COR
 
 ---
 
-## Security Features (Milestone 3)
+## Security Features (Milestone 3 → 4)
 
 ### Pairing Flow
 The app uses a **nonce-based pairing system** instead of manual token entry:
@@ -92,6 +92,8 @@ The app uses a **nonce-based pairing system** instead of manual token entry:
 - **Auto-generated credentials**: Random UUID paired per installation, never hardcoded
 - **Nonce expiry**: Pairing nonces expire after 5 minutes
 - **Single-use nonces**: Each nonce can only be used once
+- **Constant-time comparison**: Auth tokens compared with `MessageDigest.isEqual()` to prevent timing attacks
+- **Atomic state machine**: `PairingManager` tracks PENDING_APPROVAL → APPROVED → CONSUMED/EXPIRED states under `@Synchronized`; race conditions are impossible
 - **Header allowlist**: `/analyze_hls` requests accept only whitelisted headers (`user-agent`, `referer`, `origin`, `accept`, `accept-language`, `accept-encoding`)
 - **Token never exposed in UI**: The auth token is masked in the notification ("••••••••••••••••")
 - **Localhost binding**: Server listens only on `127.0.0.1:8765`
@@ -99,6 +101,9 @@ The app uses a **nonce-based pairing system** instead of manual token entry:
 
 ### HLS Analysis Security
 When analyzing HLS streams, the server only accepts specific headers that won't leak sensitive auth data through request forwarding.
+
+### Async HLS Analysis (Milestone 4)
+POST `/message` with `"type": "analyze_hls"` returns an immediate **HTTP 202 Accepted**. Analysis runs in a bounded thread pool (core=1, max=4, queue=10); results are pushed asynchronously to `DetectedStreamStore` and surfaced via `GET /status`. This prevents HTTP timeouts on long-running playlist parses while keeping concurrency safely limited.
 
 ---
 
@@ -110,7 +115,7 @@ When analyzing HLS streams, the server only accepts specific headers that won't 
 
 - **Bind address:** `127.0.0.1` exclusively — never `0.0.0.0`. The server is unreachable from any other device or network interface.
 - **Foreground service type:** `connectedDevice` — the correct type for a localhost-bound server communicating with another local app. Declared on API 34+; falls back gracefully on older versions.
-- **Database:** Room with KSP annotation processor. Schema versioned for safe migrations.
+- **Database:** Room with KSP annotation processor. Schema migration v1→v2 adds a unique index on `url` to prevent duplicate stream entries; JSON columns store variants/audio/subtitles using `org.json`.
 - **HLS parser:** Pure Kotlin `HlsAnalyzer` class supports master/media playlists, EXT-X-MAP, EXT-X-BYTERANGE, EXT-X-DISCONTINUITY.
 - **Connection pooling:** Shared `OkHttpClient` instance across all analyzer operations.
 
@@ -154,11 +159,13 @@ The APK lands at `app/build/outputs/apk/debug/app-debug.apk`.
 ```
 These are granted automatically on Firefox Android (no user prompt). They must be present in `manifest.json` *before* any `fetch()` call.
 
-### Known compatibility notes
+### WebExtension Architecture (Milestone 4)
 
-- Uses `chrome.*` storage API for broad Firefox Android version support
-- 5-second timeout on every request with clear error messaging
-- Token persisted in `chrome.storage.local` (falls back to `localStorage` if unavailable)
+The Firefox extension routes **all** network traffic through the background script via `chrome.runtime.sendMessage`. The popup makes zero direct `fetch()` calls. This follows WebExtension best practices:
+
+- **Background script** (`background.js`) owns `fetch()`, handles auto-discovery, token verification, and all API calls
+- **Popup script** (`popup.js`) communicates exclusively through `sendToBackground()` → `chrome.runtime.sendMessage`
+- Extension reconnection after server restart is handled automatically via stored auth token in `chrome.storage.local`
 
 ---
 
@@ -190,9 +197,13 @@ cd android-app
 ./gradlew testDebugUnitTest
 ```
 
-Current coverage includes:
-- **HlsAnalyzerTest** (27 tests): Master/media playlist parsing, codec classification, relative URL resolution, EXT-X-MAP/BYTERANGE/DISCONTINUITY handling, JSON serialization
-- **PairingManagerTest** (20 tests): Nonce generation, validation, expiry, single-use enforcement, edge cases
+Current coverage (76 tests, all passing):
+- **HlsAnalyzerTest** (18 tests): Master/media playlist parsing, variant/bandwidth/resolution extraction, subtitle and audio track groups, EXT-X-MAP, malformed playlist handling, JSON serialization
+- **HttpServerTest** (18 tests): Real-socket HTTP integration — health/status/bootstrap/pair/message endpoints, CORS origin rejection, auth-before-shape-validation ordering, 202 Accepted status line, constant-time auth, malformed JSON handling
+- **PairingManagerTest** (27 tests): Full nonce state machine — generation, approval, validation, expiry, single-use, concurrency safety, constant-time comparison
+- **PairingIntegrationTest** (13 tests): End-to-end pairing flows — bootstrap→approve→pair, reject/invalidate/clear, server restart simulation, distinct nonces from simultaneous bootstraps
+
+> Note: `HttpServerTest` runs the real NanoHTTPD server on an ephemeral localhost port with real `org.json` (added as a test dependency to shadow the Android stub) — no Robolectric needed.
 
 ---
 
@@ -223,15 +234,26 @@ Based on research into Mozilla documentation and Bugzilla:
 ## Known Limitations
 
 1. **No HTTPS.** The server is plaintext HTTP on localhost — acceptable for a POC but insufficient for anything exposed beyond the device.
-2. **Single-session token rotation.** Restarting the Android app generates a new token; the extension must re-pair.
+2. **Single-session token rotation.** Restarting the Android app generates a new token; the extension must re-pair (automatically via bootstrap → pair → credential).
 3. **Port assumed.** The extension assumes port 8765; consider making it configurable.
 4. **No rate limiting.** The server processes all requests without throttling.
+5. **Stream store capped at 50.** `DetectedStreamStore` keeps the 50 most recent analyzed streams; older entries are evicted.
 
 ---
 
 ## What This Is NOT
 
-- Not a video downloader.
+- Not a video downloader — HLS URLs are analyzed (variants, resolutions, tracks) but segments are never fetched or merged.
 - Not a custom browser or GeckoView integration.
 - Not production-grade security (no TLS, no session management beyond pairing nonces).
-- Not tested on real hardware — the flow is sound but actual device verification is needed before relying on it.
+
+## Device Verification (Milestone 4)
+
+Verified end-to-end on a physical device (Firefox 161, Android 15):
+
+1. Android app starts → `ServerService` foreground, server on `127.0.0.1:8765`
+2. Extension installed via `web-ext run` → auto-pairs through `/bootstrap` → `/pair/init` → `/pair` (no manual token entry)
+3. Opening an HLS page in Firefox auto-detects M3U8 URLs (webRequest + content-script capture) → POSTs `analyze_hls` → HTTP 202 → Android analyzes (bounded pool) → results stored
+4. `GET /status` (Bearer) returns analyzed streams with parsed variant resolutions (e.g. `1920x1080`, `1280x720`, `852x480`), audio/subtitle tracks
+5. Cross-origin POSTs (e.g. `https://evil.com` Origin header) rejected with HTTP 403
+6. `web-ext lint`: 0 errors, 0 warnings, 0 notices
