@@ -226,27 +226,41 @@ fun BridgeApp() {
     val context = LocalContext.current
     var isRunning by remember { mutableStateOf(false) }
     var authToken by remember { mutableStateOf("") }
-    var message by remember { mutableStateOf("Tap Start Integration to begin") }
+    var message by remember { mutableStateOf("Initializing...") }
 
-    // Bind to ServerService so we can start/stop the server through the Binder
-    val connection = remember {
-        object : ServiceConnection {
+    // Auto-start the foreground service when the app launches
+    DisposableEffect(Unit) {
+        // Start the server immediately on app launch
+        try {
+            val intent = Intent(context, ServerService::class.java)
+            intent.action = ServerService.ACTION_START_SERVER
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            message = "Server starting..."
+        } catch (e: Exception) {
+            message = "Error: ${e.message}"
+            e.printStackTrace()
+        }
+
+        // Bind to service to monitor status
+        val intent = Intent(context, ServerService::class.java)
+        val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
                 val binder = service as? ServerService.LocalBinder ?: return
                 val serviceInstance = binder.getService()
                 if (serviceInstance.isServerRunning()) {
                     isRunning = true
                     authToken = serviceInstance.getServer()?.authToken ?: ""
-                    message = "Server already running on 127.0.0.1:8765"
+                    message = "Server running on 127.0.0.1:8765"
                 }
             }
             override fun onServiceDisconnected(name: ComponentName?) {}
         }
-    }
-
-    DisposableEffect(Unit) {
-        val intent = Intent(context, ServerService::class.java)
         context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+
         onDispose {
             try {
                 context.unbindService(connection)

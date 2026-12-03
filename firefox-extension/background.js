@@ -237,6 +237,8 @@ async function notifyAndroid(detail) {
   const result = await postToBridge(message);
   if (result.ok) {
     console.log('[HLS Bridge] Success:', JSON.stringify(result.body));
+    // Show browser notification for successful detection
+    showDetectionNotification(url, result.body?.status || 'analyzing');
   } else {
     console.warn('[HLS Bridge] Failed to notify Android:', result.error || result.status);
     // If auth failed, try to re-authenticate
@@ -247,11 +249,34 @@ async function notifyAndroid(detail) {
       const retryResult = await postToBridge(message);
       if (retryResult.ok) {
         console.log('[HLS Bridge] Retry success after re-auth:', JSON.stringify(retryResult.body));
+        showDetectionNotification(url, retryResult.body?.status || 'analyzing');
       } else {
         console.warn('[HLS Bridge] Retry also failed:', retryResult.error || retryResult.status);
       }
     }
   }
+}
+
+/** Show a native browser notification when an HLS stream is detected. */
+function showDetectionNotification(url, status) {
+  const filename = url.split('/').pop() || url;
+  const title = 'HLS Stream Detected';
+  const options = {
+    type: 'basic',
+    icon: 'icon.png',
+    title: title,
+    message: `${filename}\nStatus: ${status}`,
+    silent: false,
+    requireInteraction: false,
+  };
+
+  chrome.notifications.create(`notif_${Date.now()}`, options, (notificationId) => {
+    if (chrome.runtime.lastError) {
+      console.warn('[HLS Bridge] Notification creation failed:', chrome.runtime.lastError.message);
+    } else {
+      console.log('[HLS Bridge] Notification shown:', notificationId);
+    }
+  });
 }
 
 /**
