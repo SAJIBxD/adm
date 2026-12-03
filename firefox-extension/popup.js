@@ -83,6 +83,35 @@ function setLoading(loading) {
   testBtn.disabled = loading;
 }
 
+async function pollHealth(retries = 5, delayMs = 800) {
+  for (let i = 0; i < retries; i++) {
+    try {
+      const { ok, status, body } = await fetchWithTimeout(HEALTH_URL);
+      if (ok) {
+        setConnected();
+        showIntegrationStatus(body);
+        showResponse(JSON.stringify(body, null, 2), 'success');
+        return;
+      }
+      // Server responded but returned error — keep trying briefly
+      await new Promise(r => setTimeout(r, delayMs));
+    } catch (err) {
+      // Connection refused / timeout — server may still be starting up
+      if (i < retries - 1) {
+        await new Promise(r => setTimeout(r, delayMs));
+      } else {
+        let msg = 'Server unreachable.';
+        if (err.name === 'AbortError') {
+          msg += ' Timed out — Android app may not be running.';
+        } else if (err.message && err.message.includes('Failed to fetch')) {
+          msg += ' Network error — ensure Firefox has local-network access enabled.';
+        }
+        setDisconnected(msg);
+      }
+    }
+  }
+}
+
 function setConnected() {
   statusIndicator.className = 'status-dot connected';
   statusText.textContent = 'Connected';
@@ -110,34 +139,11 @@ function showResponse(content, mode = '') {
 
 // ── Actions ───────────────────────────────────────────────────────────────────────
 
-/** Check /health and update UI accordingly. */
+/** Check /health and update UI accordingly. Uses retry polling for reliability. */
 async function checkHealth() {
   setLoading(true);
   showResponse('', '');
-
-  try {
-    const { ok, status, body } = await fetchWithTimeout(HEALTH_URL);
-    if (ok) {
-      // Server is running - show status
-      setConnected();
-      showIntegrationStatus(body);
-      showResponse(JSON.stringify(body, null, 2), 'success');
-    } else {
-      setDisconnected(`Server returned HTTP ${status}`);
-    }
-  } catch (err) {
-    let msg = 'Connection failed.';
-    if (err.name === 'AbortError') {
-      msg += ' Timed out after 5 s — Android app may not be running.';
-    } else if (err.message.includes('fetch') || err.name === 'TypeError') {
-      msg += ' Network error — ensure Firefox has local-network access enabled.';
-    } else {
-      msg += ` ${err.message}`;
-    }
-    setDisconnected(msg);
-  } finally {
-    setLoading(false);
-  }
+  await pollHealth();
 }
 
 /** Show integration status details. */
@@ -168,6 +174,13 @@ async function updateStreamCount() {
   } catch (e) {
     streamCount.textContent = '0';
   }
+}
+
+/** Periodically refresh the stream count so the popup stays current. */
+function startStreamCountPolling() {
+  setInterval(async () => {
+    await updateStreamCount();
+  }, 3000);
 }
 
 /** Send a test message to POST /message. */
@@ -219,4 +232,6 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // Auto-connect on load - no manual token entry needed
   await checkHealth();
+  // Poll stream count every 3s so popup stays up-to-date
+  startStreamCountPolling();
 });

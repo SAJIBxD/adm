@@ -261,9 +261,9 @@ async function notifyAndroid(detail) {
 function showDetectionNotification(url, status) {
   const filename = url.split('/').pop() || url;
   const title = 'HLS Stream Detected';
+  // Omit icon to avoid silent failures when icon file is missing
   const options = {
     type: 'basic',
-    icon: 'icon.png',
     title: title,
     message: `${filename}\nStatus: ${status}`,
     silent: false,
