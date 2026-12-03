@@ -15,42 +15,56 @@ const TIMEOUT_MS = 5000;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────────
 
-/** Send a message to the background script and return the response. */
-async function sendToBackground(message) {
-  return new Promise((resolve, reject) => {
-    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-      chrome.runtime.sendMessage(message, (response) => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-        } else {
-          resolve(response);
-        }
-      });
-    } else {
-      reject(new Error('chrome.runtime not available'));
-    }
-  });
-}
-
-/** Helper: fetch with timeout for direct server calls (fallback). */
+/** Helper: fetch with timeout for direct server calls. */
 async function fetchWithTimeout(url, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const res = await fetch(url, { ...options, signal: controller.signal });
+    const res = await fetch(url, { ...options, signal: controller.signal, credentials: 'omit' });
     clearTimeout(timer);
     const text = await res.text();
-    let body;
     try {
-      body = JSON.parse(text);
+      return { ok: res.ok, status: res.status, body: JSON.parse(text) };
     } catch {
-      body = text;
+      return { ok: res.ok, status: res.status, body: text };
     }
-    return { ok: res.ok, status: res.status, body };
   } catch (err) {
     clearTimeout(timer);
     throw err;
   }
+}
+
+/** Get auth token from storage. */
+function getAuthToken() {
+  return new Promise(resolve => {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.get(['bb_auth_token'], result => resolve(result['bb_auth_token'] || ''));
+    } else {
+      resolve(localStorage.getItem('bb_auth_token') || '');
+    }
+  });
+}
+
+/** Find the actual server URL (try localhost first, then LAN IP). */
+async function findServerUrl() {
+  // Try localhost first
+  const localResult = await fetchWithTimeout('http://127.0.0.1:8765/health').catch(() => null);
+  if (localResult?.ok) {
+    console.log('[Popup] Using localhost');
+    return 'http://127.0.0.1:8765';
+  }
+
+  // Fall back to LAN IP
+  const lanResult = await fetchWithTimeout('http://127.0.0.1:8765/server-ip').catch(() => null);
+  if (lanResult?.ok) {
+    const ip = lanResult.body?.localIP;
+    if (ip) {
+      console.log('[Popup] Using LAN IP:', ip);
+      return `http://${ip}:8765`;
+    }
+  }
+
+  return null;
 }
 
 // ── UI updaters ───────────────────────────────────────────────────────────────────
@@ -62,13 +76,13 @@ function setLoading(loading) {
   testBtn.disabled = loading;
 }
 
-function setConnected() {
+function setConnected(serverUrl) {
   statusIndicator.className = 'status-dot connected';
   statusText.textContent = 'Connected';
   statusText.style.color = 'var(--color-success)';
   testBtn.disabled = false;
   detailsBox.style.display = 'block';
-  showResponse('Integration active. HLS detection running.', 'success');
+  showResponse(`Integration active via ${serverUrl}`, 'success');
 }
 
 function setDisconnected(msg) {
@@ -87,22 +101,29 @@ function showResponse(content, mode = '') {
 
 // ── Actions ───────────────────────────────────────────────────────────────────────
 
-/** Ask background script for health check. */
+/** Check health by calling server directly. */
 async function checkHealth() {
   setLoading(true);
   showResponse('', '');
+
+  const serverUrl = await findServerUrl();
+  if (!serverUrl) {
+    setDisconnected('Cannot reach Android server. Make sure the app is running.');
+    return;
+  }
+
   try {
-    const response = await sendToBackground({ type: 'health_check' });
-    if (response?.ok) {
-      setConnected();
-      showIntegrationStatus(response.body);
-      await updateStreamCount();
+    const result = await fetchWithTimeout(`${serverUrl}/health`);
+    if (result?.ok) {
+      setConnected(serverUrl);
+      showIntegrationStatus(result.body);
+      await updateStreamCount(serverUrl);
     } else {
-      setDisconnected(response?.body?.message || 'Health check failed');
+      setDisconnected('Health check failed');
     }
   } catch (err) {
     console.error('[Popup] Health check error:', err);
-    setDisconnected('Background script not responding. Extension may need to be reinstalled.');
+    setDisconnected('Connection error: ' + err.message);
   }
 }
 
@@ -113,37 +134,65 @@ function showIntegrationStatus(serverInfo) {
   integrationStatus.textContent = 'Auto-pairing';
 }
 
-/** Ask background script for stream count. */
-async function updateStreamCount() {
+/** Update stream count by calling server directly. */
+async function updateStreamCount(serverUrl) {
+  if (!serverUrl) return;
+
   try {
-    const response = await sendToBackground({ type: 'get_stream_count' });
-    if (response?.ok && response.body) {
-      const count = response.body.detectedStreams ? response.body.detectedStreams.length : 0;
+    const token = await getAuthToken();
+    const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
+
+    const result = await fetchWithTimeout(`${serverUrl}/status`, { headers }).catch(() => null);
+    if (result?.ok && result.body) {
+      const count = result.body.detectedStreams ? result.body.detectedStreams.length : 0;
       streamCount.textContent = count;
     } else {
       streamCount.textContent = '0';
     }
   } catch (e) {
+    console.error('[Popup] Stream count error:', e);
     streamCount.textContent = '0';
   }
 }
 
-/** Periodically refresh the stream count so the popup stays current. */
-function startStreamCountPolling() {
-  setInterval(async () => {
-    await updateStreamCount();
+/** Periodically refresh the stream count. */
+let pollInterval = null;
+function startStreamCountPolling(serverUrl) {
+  if (pollInterval) clearInterval(pollInterval);
+  pollInterval = setInterval(() => {
+    if (serverUrl) updateStreamCount(serverUrl);
   }, 3000);
 }
 
-/** Send a test message via background script. */
-async function sendTestMessage() {
+/** Send a test message via direct POST. */
+async function sendTestMessage(serverUrl) {
+  if (!serverUrl) {
+    showResponse('No server URL available', 'error');
+    return;
+  }
+
   showResponse('Sending test message...', 'info');
+
   try {
-    const response = await sendToBackground({ type: 'send_test_message' });
-    if (response?.ok) {
-      showResponse(JSON.stringify(response.body, null, 2), 'success');
+    const token = await getAuthToken();
+    const result = await fetchWithTimeout(`${serverUrl}/message`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        id: `test_${Date.now()}`,
+        type: 'test',
+        timestamp: Date.now(),
+        payload: { message: 'Test ping from extension' }
+      }),
+    });
+
+    if (result?.ok) {
+      showResponse(JSON.stringify(result.body, null, 2), 'success');
     } else {
-      showResponse(`Error: ${response?.body?.message || 'Unknown error'}`, 'error');
+      showResponse(`Error: ${result?.body?.message || 'Unknown error'}`, 'error');
     }
   } catch (err) {
     console.error('[Popup] Test message error:', err);
@@ -153,12 +202,15 @@ async function sendTestMessage() {
 
 // ── Init ──────────────────────────────────────────────────────────────────────────
 
+let currentServerUrl = null;
+
 document.addEventListener('DOMContentLoaded', async () => {
-  if (testBtn) {
-    testBtn.addEventListener('click', sendTestMessage);
+  // Auto-connect on load
+  currentServerUrl = await findServerUrl();
+  if (currentServerUrl) {
+    await checkHealth();
+    startStreamCountPolling(currentServerUrl);
+  } else {
+    setDisconnected('Android app not found. Start the app and try again.');
   }
-  // Auto-connect on load - no manual token entry needed
-  await checkHealth();
-  // Poll stream count every 3s so popup stays up-to-date
-  startStreamCountPolling();
 });
