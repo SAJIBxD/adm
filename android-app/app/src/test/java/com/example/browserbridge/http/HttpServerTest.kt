@@ -132,19 +132,23 @@ class HttpServerTest {
     // ── Pairing end-to-end ─────────────────────────────────────────────
 
     @Test
-    fun `full pairing flow bootstrap-init-pair succeeds`() {
+    fun `full pairing flow bootstrap-init-approve-pair succeeds`() {
         // 1. Bootstrap
         val bootstrapBody = fetchGet("http://127.0.0.1:$port/bootstrap", mapOf("origin" to "moz-extension://test"))
         val nonce = JSONObject(bootstrapBody).getString("pairingNonce")
 
-        // 2. Pair init (approve)
+        // 2. Pair init — nonce goes PENDING_APPROVAL, notification callback fires
         fetchPost(
             "http://127.0.0.1:$port/pair/init",
             """{"clientNonce":"$nonce"}""",
             extraHeaders = mapOf("origin" to "moz-extension://test")
         )
+        assertEquals(nonce, server.pairingManager.getPendingNonce())
 
-        // 3. Pair (consume → get credential)
+        // 3. Explicit user approval (notification button)
+        assertTrue(server.approvePairingNonce(nonce))
+
+        // 4. Pair (consume → get credential)
         val pairBody = fetchPost(
             "http://127.0.0.1:$port/pair",
             """{"clientNonce":"$nonce"}""",
@@ -155,7 +159,7 @@ class HttpServerTest {
         val cred = pairObj.getString("credential")
         assertNotNull(cred)
 
-        // 4. Use credential
+        // 5. Use credential
         val statusBody = fetchGet("http://127.0.0.1:$port/status", authToken = cred)
         assertTrue(statusBody.contains("\"running\":true"))
     }
@@ -170,12 +174,101 @@ class HttpServerTest {
         assertEquals(401, code)
     }
 
+    // ── Regression: /pair/init must never auto-approve (Phase 1a) ──────
+
+    @Test
+    fun `pair init does not auto-approve - pair before approval returns 401`() {
+        val bootstrapBody = fetchGet("http://127.0.0.1:$port/bootstrap", mapOf("origin" to "moz-extension://test"))
+        val nonce = JSONObject(bootstrapBody).getString("pairingNonce")
+
+        fetchPost("http://127.0.0.1:$port/pair/init", """{"clientNonce":"$nonce"}""",
+            extraHeaders = mapOf("origin" to "moz-extension://test"))
+
+        // Nonce is pending but NOT approved — /pair must fail without user action.
+        assertEquals(nonce, server.pairingManager.getPendingNonce())
+        val (_, code, _) = fetchPostWithCode(
+            "http://127.0.0.1:$port/pair",
+            """{"clientNonce":"$nonce"}""",
+            extraHeaders = mapOf("origin" to "moz-extension://test")
+        )
+        assertEquals(401, code)
+    }
+
+    @Test
+    fun `pair init fires pairing-request callback with pending nonce`() {
+        val requested = java.util.Collections.synchronizedList(mutableListOf<String>())
+        server.stop()
+        port = findFreePort()
+        server = HttpServer(TestContext(), port, onPairingRequested = { requested.add(it) })
+        server.start()
+
+        val bootstrapBody = fetchGet("http://127.0.0.1:$port/bootstrap", mapOf("origin" to "moz-extension://test"))
+        val nonce = JSONObject(bootstrapBody).getString("pairingNonce")
+
+        fetchPost("http://127.0.0.1:$port/pair/init", """{"clientNonce":"$nonce"}""",
+            extraHeaders = mapOf("origin" to "moz-extension://test"))
+
+        // The notification path is the ONLY approval path — it must be invoked.
+        synchronized(requested) {
+            assertEquals(listOf(nonce), requested.toList())
+        }
+    }
+
+    @Test
+    fun `adoptClientNonce adopts unknown client nonce but keeps it pending`() {
+        // Simulates app restart: client kept its old nonce, server has none pending.
+        server.clearPairingState()
+        val staleClientNonce = "stale-client-nonce-after-restart"
+
+        fetchPost("http://127.0.0.1:$port/pair/init", """{"clientNonce":"$staleClientNonce"}""",
+            extraHeaders = mapOf("origin" to "moz-extension://test"))
+
+        // Adopted, pending — but pairing still requires explicit approval.
+        assertEquals(staleClientNonce, server.pairingManager.getPendingNonce())
+        val (_, code, _) = fetchPostWithCode(
+            "http://127.0.0.1:$port/pair",
+            """{"clientNonce":"$staleClientNonce"}""",
+            extraHeaders = mapOf("origin" to "moz-extension://test")
+        )
+        assertEquals(401, code)
+
+        // Explicit approval unlocks pairing.
+        assertTrue(server.approvePairingNonce(staleClientNonce))
+        val pairBody = fetchPost(
+            "http://127.0.0.1:$port/pair",
+            """{"clientNonce":"$staleClientNonce"}""",
+            extraHeaders = mapOf("origin" to "moz-extension://test")
+        )
+        assertTrue(JSONObject(pairBody).getBoolean("success"))
+    }
+
+    @Test
+    fun `rejected nonce returns 401 and approval after reject fails`() {
+        val bootstrapBody = fetchGet("http://127.0.0.1:$port/bootstrap", mapOf("origin" to "moz-extension://test"))
+        val nonce = JSONObject(bootstrapBody).getString("pairingNonce")
+        fetchPost("http://127.0.0.1:$port/pair/init", """{"clientNonce":"$nonce"}""",
+            extraHeaders = mapOf("origin" to "moz-extension://test"))
+
+        // User taps Reject
+        server.rejectPairingNonce()
+
+        val (_, code, _) = fetchPostWithCode(
+            "http://127.0.0.1:$port/pair",
+            """{"clientNonce":"$nonce"}""",
+            extraHeaders = mapOf("origin" to "moz-extension://test")
+        )
+        assertEquals(401, code)
+        // Reject consumed the pending state — late approval cannot resurrect it.
+        assertFalse(server.approvePairingNonce(nonce))
+    }
+
     @Test
     fun `pair with consumed nonce returns 401 on reuse`() {
         val bootstrapBody = fetchGet("http://127.0.0.1:$port/bootstrap", mapOf("origin" to "moz-extension://test"))
         val nonce = JSONObject(bootstrapBody).getString("pairingNonce")
         fetchPost("http://127.0.0.1:$port/pair/init", """{"clientNonce":"$nonce"}""",
             extraHeaders = mapOf("origin" to "moz-extension://test"))
+        server.approvePairingNonce(nonce)
         fetchPost("http://127.0.0.1:$port/pair", """{"clientNonce":"$nonce"}""",
             extraHeaders = mapOf("origin" to "moz-extension://test"))
         // reuse fails
@@ -245,6 +338,8 @@ class HttpServerTest {
         val nonce = JSONObject(b).getString("pairingNonce")
         fetchPost("http://127.0.0.1:$port/pair/init", """{"clientNonce":"$nonce"}""",
             extraHeaders = mapOf("origin" to "moz-extension://test"))
+        // Explicit user approval — /pair/init no longer auto-approves (Phase 1a fix).
+        assertTrue("server.approvePairingNonce must accept a pending nonce", server.approvePairingNonce(nonce))
         val p = fetchPost("http://127.0.0.1:$port/pair", """{"clientNonce":"$nonce"}""",
             extraHeaders = mapOf("origin" to "moz-extension://test"))
         return JSONObject(p).getString("credential")

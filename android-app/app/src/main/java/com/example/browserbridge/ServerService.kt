@@ -1,19 +1,14 @@
 package com.example.browserbridge
 
-import android.app.Service
-import android.content.Context
-import android.content.Intent
-import android.content.SharedPreferences
-import android.os.Build
-import android.os.Binder
-import android.os.IBinder
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import fi.iki.elonen.NanoHTTPD
-import org.json.JSONObject
-import java.util.UUID
 
 /**
  * Android Service that hosts the NanoHTTPD server for the Browser Bridge.
@@ -26,13 +21,13 @@ class ServerService : Service() {
 
     companion object {
         const val CHANNEL_ID = "browser_bridge_channel"
+        const val PAIRING_CHANNEL_ID = "browser_bridge_pairing_channel"
         const val NOTIFICATION_ID = 1001
+        const val PAIRING_NOTIFICATION_ID = 1002
         const val TAG = "BrowserBridge"
         const val ACTION_START_SERVER = "com.example.browserbridge.action.START_SERVER"
         const val ACTION_STOP_SERVER = "com.example.browserbridge.action.STOP_SERVER"
         const val ACTION_PAIRING_REQUEST = "com.example.browserbridge.action.PAIRING_REQUEST"
-        const val ACTION_PAIRING_RESULT = "com.example.browserbridge.action.PAIRING_RESULT"
-        const val EXTRA_CREDENTIAL = "com.example.browserbridge.extra.CREDENTIAL"
         const val EXTRA_PAIRING_NONCE = "com.example.browserbridge.extra.PAIRING_NONCE"
         const val ACTION_PAIRING_APPROVE = "com.example.browserbridge.action.PAIRING_APPROVE"
         const val ACTION_PAIRING_REJECT = "com.example.browserbridge.action.PAIRING_REJECT"
@@ -48,9 +43,6 @@ class ServerService : Service() {
     /** The HTTP server instance, owned entirely by this service. */
     private var httpServer: HttpServer? = null
 
-    /** The stored credential from pairing flow. */
-    private var storedCredential: String = ""
-
     override fun onCreate() {
         super.onCreate()
         android.util.Log.i(TAG, "ServerService onCreate")
@@ -59,41 +51,30 @@ class ServerService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         android.util.Log.i(TAG, "ServerService onStartCommand")
-        when {
-            intent?.action == ACTION_START_SERVER -> {
-                val port = intent?.getIntExtra("port", 8765) ?: 8765
+        when (intent?.action) {
+            ACTION_START_SERVER -> {
+                val port = intent.getIntExtra("port", 8765)
                 startServer(port)
             }
-            intent?.action == ACTION_STOP_SERVER -> {
-                stopServer()
+            ACTION_STOP_SERVER -> stopServer()
+            ACTION_PAIRING_REQUEST -> {
+                // Pairing request path kept for explicit startService callers
+                // (tests, UI). The normal HTTP path invokes the callback directly.
+                intent.getStringExtra(EXTRA_PAIRING_NONCE)?.let { showPairingNotification(it) }
             }
-            intent?.action == ACTION_PAIRING_REQUEST -> {
-                // New pairing request — show approval notification
-                val nonce = intent?.getStringExtra(EXTRA_PAIRING_NONCE)
-                if (nonce != null) {
-                    showPairingNotification(nonce)
-                } else {
-                    // Legacy path: direct credential provision
-                    val credential = intent?.getStringExtra(EXTRA_CREDENTIAL)
-                    if (credential != null) {
-                        storeProvisionedCredential(credential)
-                        val broadcast = Intent(ACTION_PAIRING_RESULT).apply {
-                            putExtra(EXTRA_CREDENTIAL, credential)
-                        }
-                        LocalBroadcastManager.getInstance(this).sendBroadcast(broadcast)
-                    }
-                }
-            }
-            intent?.action == ACTION_PAIRING_APPROVE -> {
+            ACTION_PAIRING_APPROVE -> {
                 val nonce = intent.getStringExtra(EXTRA_PAIRING_NONCE)
-                if (nonce != null) {
-                    httpServer?.approvePairingNonce(nonce)
-                    android.util.Log.i(TAG, "Pairing approved for nonce: $nonce")
+                if (nonce != null && httpServer?.approvePairingNonce(nonce) == true) {
+                    android.util.Log.i(TAG, "Pairing approved by user for nonce: $nonce")
+                } else {
+                    android.util.Log.w(TAG, "Pairing approve ignored — nonce missing, expired, or not pending")
                 }
+                dismissPairingNotification()
             }
-            intent?.action == ACTION_PAIRING_REJECT -> {
+            ACTION_PAIRING_REJECT -> {
                 httpServer?.invalidatePairingNonce()
-                android.util.Log.i(TAG, "Pairing rejected")
+                android.util.Log.i(TAG, "Pairing rejected by user")
+                dismissPairingNotification()
             }
         }
         return START_STICKY
@@ -122,11 +103,15 @@ class ServerService : Service() {
             return ""
         }
 
-        val server = HttpServer(this, port)
+        val server = HttpServer(
+            context = this,
+            port = port,
+            onPairingRequested = { nonce -> showPairingNotification(nonce) }
+        )
         server.start()
         httpServer = server
 
-        val notification = buildNotification(server.authToken, server.serverPort)
+        val notification = buildNotification(server.serverPort)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification,
                 android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -142,7 +127,7 @@ class ServerService : Service() {
     fun stopServer() {
         httpServer?.stop()
         httpServer = null
-        stopForeground(true)
+        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         android.util.Log.i(TAG, "Server and service stopped")
     }
@@ -153,32 +138,13 @@ class ServerService : Service() {
     /** Returns true if the server is currently running. */
     fun isServerRunning(): Boolean = httpServer != null && httpServer!!.isRunning
 
-    /** Start the pairing flow by delegating to the server's PairingManager. */
-    fun startPairingFlow(): String {
-        return httpServer?.generatePairingNonce() ?: UUID.randomUUID().toString()
-    }
-
-    /** Store the credential that the extension obtains after successful pairing. */
-    fun storeProvisionedCredential(credential: String) {
-        // Store credential reference via HttpServer's method
-        httpServer?.credentialStore(credential)
-        // Also update our local store
-        storedCredential = credential
-        android.util.Log.i(TAG, "Credential provisioned via pairing flow")
-    }
-
-    /** Get the current auth token (for UI display). */
-    fun getAuthToken(): String {
-        return if (storedCredential.isNotEmpty()) storedCredential else ""
-    }
-
     /** Get port from the server. */
     fun getServerPort(): Int {
         return httpServer?.serverPort ?: 8765
     }
 
-    private fun buildNotification(authToken: String, port: Int): android.app.Notification {
-        val intent = Intent(this, android.app.Activity::class.java).apply {
+    private fun buildNotification(port: Int): android.app.Notification {
+        val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val pendingIntent = android.app.PendingIntent.getActivity(this, 0, intent,
@@ -187,7 +153,6 @@ class ServerService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Browser Bridge Active")
             .setContentText("HTTP server on 127.0.0.1:$port")
-            .setSubText("Auth: …${authToken.takeLast(6)}")
             .setSmallIcon(android.R.drawable.ic_menu_manage)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
@@ -195,47 +160,70 @@ class ServerService : Service() {
             .build()
     }
 
-    /** Show a pairing approval notification with approve/reject action buttons. */
+    /**
+     * Show a pairing approval notification with Approve/Reject action buttons.
+     * Buttons deliver startService intents to this service (explicit component) —
+     * there is no BroadcastReceiver, so getBroadcast would be silently dead.
+     * Safe to call from the NanoHTTPD worker thread that handled /pair/init.
+     */
     fun showPairingNotification(nonce: String) {
         // Approve action
-        val approveIntent = Intent(ACTION_PAIRING_APPROVE).apply {
+        val approveIntent = Intent(this, ServerService::class.java).apply {
+            action = ACTION_PAIRING_APPROVE
             putExtra(EXTRA_PAIRING_NONCE, nonce)
         }
-        val approvePendingIntent = android.app.PendingIntent.getBroadcast(
+        val approvePendingIntent = android.app.PendingIntent.getService(
             this,
             nonce.hashCode(),
             approveIntent,
-            android.app.PendingIntent.FLAG_IMMUTABLE
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
         )
 
         // Reject action
-        val rejectIntent = Intent(ACTION_PAIRING_REJECT).apply {
+        val rejectIntent = Intent(this, ServerService::class.java).apply {
+            action = ACTION_PAIRING_REJECT
             putExtra(EXTRA_PAIRING_NONCE, nonce)
         }
-        val rejectPendingIntent = android.app.PendingIntent.getBroadcast(
+        val rejectPendingIntent = android.app.PendingIntent.getService(
             this,
-            (nonce.hashCode() + 1),
+            nonce.hashCode() + 1,
             rejectIntent,
-            android.app.PendingIntent.FLAG_IMMUTABLE
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        // Tapping the notification body opens the app (fallback if buttons are cramped)
+        val contentIntent = Intent(this, MainActivity::class.java)
+        val contentPendingIntent = android.app.PendingIntent.getActivity(
+            this,
+            nonce.hashCode() + 2,
+            contentIntent,
+            android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val notification = NotificationCompat.Builder(this, PAIRING_CHANNEL_ID)
             .setContentTitle("Browser Bridge — Pairing Request")
-            .setContentText("A Firefox extension is requesting access. Tap to approve or reject.")
+            .setContentText("A Firefox extension is requesting access. Approve or reject?")
             .setSmallIcon(android.R.drawable.ic_menu_agenda)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(false)
+            .setContentIntent(contentPendingIntent)
+            .setAutoCancel(true)
             .addAction(android.R.drawable.ic_menu_compass, "Approve", approvePendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Reject", rejectPendingIntent)
             .build()
 
         val nm = getSystemService(NotificationManager::class.java) as NotificationManager
-        nm.notify(NOTIFICATION_ID + 1, notification)
+        nm.notify(PAIRING_NOTIFICATION_ID, notification)
         android.util.Log.i(TAG, "Pairing notification shown for nonce: $nonce")
+    }
+
+    private fun dismissPairingNotification() {
+        val nm = getSystemService(NotificationManager::class.java) as NotificationManager
+        nm.cancel(PAIRING_NOTIFICATION_ID)
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = getSystemService(NotificationManager::class.java) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
             "Browser Bridge",
@@ -243,7 +231,15 @@ class ServerService : Service() {
         ).apply {
             description = "Keeps the local HTTP server alive"
         }
-        val nm = getSystemService(NotificationManager::class.java) as NotificationManager
+        // High importance so the pairing prompt presents as a heads-up on Android 8+
+        val pairingChannel = NotificationChannel(
+            PAIRING_CHANNEL_ID,
+            "Pairing Requests",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "Prompts to approve or reject browser pairing requests"
+        }
         nm.createNotificationChannel(channel)
+        nm.createNotificationChannel(pairingChannel)
     }
 }

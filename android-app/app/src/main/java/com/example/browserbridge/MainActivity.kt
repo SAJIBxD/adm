@@ -55,7 +55,11 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Request code for the POST_NOTIFICATIONS runtime grant (used by BridgeApp). */
+private const val REQUEST_POST_NOTIFICATIONS = 4001
+
 class MainActivity : ComponentActivity() {
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -64,6 +68,23 @@ class MainActivity : ComponentActivity() {
                     BridgeApp()
                 }
             }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_POST_NOTIFICATIONS &&
+            (grantResults.isEmpty() || grantResults[0] != android.content.pm.PackageManager.PERMISSION_GRANTED)
+        ) {
+            // Surface the consequence — pairing approval arrives via notification.
+            android.util.Log.w(
+                "BrowserBridge",
+                "Notification permission denied — pairing approval prompts will not appear"
+            )
         }
     }
 }
@@ -360,6 +381,25 @@ fun BridgeApp() {
     var isRunning by remember { mutableStateOf(false) }
     var authToken by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("Initializing...") }
+
+    // Android 13+ requires a runtime grant for POST_NOTIFICATIONS. Without it the
+    // pairing approval notification never appears and pairing cannot complete.
+    // Ask on first launch; pairing still works if the user denies (they can approve
+    // from the in-app prompt once notification permission is granted later).
+    DisposableEffect(context) {
+        val activity = context as? ComponentActivity
+        if (activity != null &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            activity.requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_POST_NOTIFICATIONS
+            )
+        }
+        onDispose { }
+    }
 
     // Auto-start the foreground service when the app launches
     DisposableEffect(Unit) {

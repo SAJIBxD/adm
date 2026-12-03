@@ -1,7 +1,6 @@
 package com.example.browserbridge
 
 import android.content.Context
-import android.content.Intent
 import android.content.SharedPreferences
 import android.util.Log
 import com.example.browserbridge.hls.HlsAnalyzer
@@ -36,7 +35,14 @@ class HttpServer(
     private val context: Context,
     private val port: Int = 8765,
     /** Socket read timeout in milliseconds (default 10s). */
-    private val socketReadTimeout: Int = 10_000
+    private val socketReadTimeout: Int = 10_000,
+    /**
+     * Invoked on a NanoHTTPD worker thread when a client requests pairing and the
+     * nonce is awaiting user approval. ServerService sets this to show the
+     * approval notification. MUST show the notification before returning —
+     * there is no second notification path.
+     */
+    private val onPairingRequested: (nonce: String) -> Unit = {}
 ) : NanoHTTPD("127.0.0.1", port) {
 
     private val sharedPrefs: SharedPreferences =
@@ -187,14 +193,25 @@ class HttpServer(
             return errorResponse(NanoHTTPD.Response.Status.BAD_REQUEST, "Missing clientNonce")
         }
 
-        val approved = pairingManager.approveNonce(clientNonce)
-        Log.i(TAG, "Pair init received – nonce ${if (approved) "approved" else "already approved"}: $clientNonce")
-
-        // Notify the Android app to show a pairing confirmation notification
-        val intent = Intent(ServerService.ACTION_PAIRING_REQUEST).apply {
-            putExtra(ServerService.EXTRA_PAIRING_NONCE, clientNonce)
+        // Security: /pair/init must never approve anything by itself. The nonce enters
+        // PENDING_APPROVAL and stays there until the user explicitly approves it via the
+        // approval notification. If this nonce was never issued by /bootstrap, reissue.
+        val pending = pairingManager.getPendingNonce()
+        if (pending == null || pending != clientNonce) {
+            // Client presents a nonce we didn't issue (or an older one) — accept it as the
+            // new pairing candidate and notify the user for approval.
+            pairingManager.adoptClientNonce(clientNonce)
         }
-        context.sendBroadcast(intent)
+
+        Log.i(TAG, "Pair init received – nonce pending user approval: $clientNonce")
+
+        // Show the approval notification synchronously. The nonce remains PENDING_APPROVAL
+        // until the user taps Approve (-> validateAndConsume) or Reject.
+        try {
+            onPairingRequested(clientNonce)
+        } catch (e: Exception) {
+            Log.e(TAG, "Pairing notification callback failed", e)
+        }
 
         val resp = JSONObject()
         resp.put("ok", true)
@@ -253,17 +270,6 @@ class HttpServer(
         )
         response.addHeader("Access-Control-Allow-Origin", "*")
         return response
-    }
-
-    /** Store the credential that the extension obtains after successful pairing. */
-    fun storeProvisionedCredential(credential: String) {
-        setAuthToken(credential)
-        Log.i(TAG, "Credential provisioned via pairing flow")
-    }
-
-    /** Public accessor for ServerService to store credentials. */
-    fun credentialStore(credential: String) {
-        storeProvisionedCredential(credential)
     }
 
     /** Handle /health endpoint — no auth, no sensitive data. */
@@ -454,7 +460,8 @@ class HttpServer(
         val jobId = UUID.randomUUID().toString()
         android.util.Log.i(TAG, "Analyzing HLS stream (async job=$jobId): $streamUrl")
 
-        analysisExecutor.execute {
+        try {
+            analysisExecutor.execute {
             try {
                 val analyzer = HlsAnalyzer(HlsAnalyzer.sharedClient)
                 val result: HlsAnalysisResult = analyzer.analyze(streamUrl, headersMap)
@@ -486,6 +493,14 @@ class HttpServer(
                     error = "Analysis failed: ${e.message}"
                 ))
             }
+            }
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            // Pool saturated (4 threads + 10 queued). A queue-full here would
+            // otherwise surface as an uncaught 500; the client should retry
+            // later, so report 503 instead.
+            android.util.Log.w(TAG, "HLS analysis queue full — returning 503 (job=$jobId)")
+            return errorResponse(NanoHTTPD.Response.Status.SERVICE_UNAVAILABLE,
+                "HLS analysis queue is full — try again later")
         }
 
         // Return 202 Accepted immediately

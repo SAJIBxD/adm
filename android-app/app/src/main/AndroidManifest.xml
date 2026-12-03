@@ -11,6 +11,13 @@
     <uses-permission
         android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"
         android:minSdkVersion="34" />
+
+    <!--
+        POST_NOTIFICATIONS (Android 13+/API 33+) is required for the pairing
+        approval notification to appear. Without the runtime grant, the user
+        can never approve pairing — keep it requested before first pairing.
+    -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!--
         Consider FOREGROUND_SERVICE_SPECIAL_USE for Android 15+ (API 36+)
         when the service needs to persist across restarts with special use approval.

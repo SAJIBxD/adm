@@ -379,11 +379,16 @@ async function autoDiscoverAndAuth() {
     console.warn('[HLS Bridge] Pair init error:', err.message);
   }
 
-  // Step 4: Poll /pair until user approves (with exponential backoff)
-  // Max ~30 seconds of retries (6 attempts × ~5s interval)
-  const MAX_PAIR_RETRIES = 6;
+  // Step 4: Poll /pair until the user approves on the Android notification.
+  // The nonce stays pending for 5 minutes server-side (PairingManager
+  // DEFAULT_NONCE_EXPIRY_MS), so poll for the same window — a human often
+  // takes longer than 30s to notice and tap Approve. 401 means "not yet
+  // approved" (or expired, indistinguishable client-side), so keep polling
+  // until success or the window closes.
+  const MAX_PAIR_RETRIES = 60; // 60 × 5s = 5 min, matching server nonce expiry
+  const PAIR_POLL_INTERVAL_MS = 5000;
   for (let attempt = 0; attempt < MAX_PAIR_RETRIES; attempt++) {
-    await new Promise(r => setTimeout(r, 5000)); // Wait for user to see & tap notification
+    await new Promise(r => setTimeout(r, PAIR_POLL_INTERVAL_MS));
 
     try {
       const pairResponse = await fetch(`${_activeBaseUrl}/pair`, {
@@ -466,24 +471,27 @@ async function initConnection() {
 async function verifyTokenValidity() {
   if (!authToken) return false;
 
-  try {
-    const response = await fetch(`${_activeBaseUrl}/health`, {
-      method: 'GET',
-      credentials: 'omit',
-    });
-    // /health doesn't require auth, so we can always reach it
-    // If the server is running, the token may still be valid
+  // Verify the token against the AUTHENTICATED /status endpoint. /health takes
+  // no credentials, so a 200 there says nothing about the token — an invalid
+  // token used to be reported as "verified". 401 here means the server no
+  // longer recognizes the credential (e.g. server data cleared): re-pair.
+  const result = await getFromBridge('/status');
+  if (result.ok) {
     isConnected = true;
     reconnectAttempts = 0;
     console.log('[HLS Bridge] Token verified, connection active');
     return true;
-  } catch (err) {
-    console.warn('[HLS Bridge] Token verification failed, attempting re-auth:', err.message);
-    // Token may be invalid, try auto-discovery
+  }
+  if (result.status === 401 || result.status === 403) {
+    console.warn('[HLS Bridge] Stored token rejected (' + result.status + '), re-pairing');
     authToken = '';
     const reconnected = await autoDiscoverAndAuth();
     return reconnected;
   }
+  // Server unreachable (network error / 5xx) — keep the token; retry later.
+  console.warn('[HLS Bridge] Bridge unreachable during token check:', result.error || result.status);
+  isConnected = false;
+  return false;
 }
 
 /** Exponential backoff reconnection. */

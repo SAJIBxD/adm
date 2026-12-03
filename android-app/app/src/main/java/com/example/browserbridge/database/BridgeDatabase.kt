@@ -24,37 +24,45 @@ abstract class BridgeDatabase : RoomDatabase() {
          * for the same stream URL. Conflict resolution is REPLACE so updates
          * to an existing row simply overwrite the old record.
          *
-         * Because the v1 DB may contain duplicate URLs, we migrate in three steps:
-         * 1. Create a new table with the unique constraint.
-         * 2. INSERT OR IGNORE deduplicated rows from the old table.
-         * 3. Drop the old table and rename the new one.
+         * The v1 DB may contain duplicate URLs, so we migrate in four steps:
+         * 1. Create the new table with the exact column names/types Room's v2
+         *    entity expects (page_url, detected_at, *_json — NOT the Kotlin
+         *    property names; a previous version of this migration invented
+         *    names that never existed and crashed on real upgrades).
+         * 2. Copy rows deduplicated by url — SQLite takes the bare columns
+         *    from the row matching MAX(detected_at) in a GROUP BY query.
+         * 3. Swap tables.
+         * 4. Create the NAMED unique index (`index_detected_streams_url`).
+         *    Room's schema validation matches indices by name — an inline
+         *    UNIQUE constraint only produces a sqlite_autoindex_*, which
+         *    fails validation on open.
          */
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(database: SupportSQLiteDatabase) {
-                // Step 1: Create the new table schema with the unique index.
+                // Step 1: Recreate the table exactly as Room expects for v2.
                 database.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS `detected_streams_new` (
                       `id` TEXT NOT NULL,
-                      `url` TEXT NOT NULL UNIQUE,
-                      `pageUrl` TEXT NOT NULL DEFAULT '',
-                      `detectedAt` INTEGER NOT NULL DEFAULT 0,
-                      `status` TEXT NOT NULL DEFAULT 'pending',
+                      `url` TEXT NOT NULL,
+                      `page_url` TEXT NOT NULL,
+                      `detected_at` INTEGER NOT NULL,
+                      `status` TEXT NOT NULL,
                       `error` TEXT,
-                      `variants` BLOB,
-                      `audio_tracks` BLOB,
-                      `subtitle_tracks` BLOB,
+                      `variants_json` TEXT NOT NULL,
+                      `audio_tracks_json` TEXT NOT NULL,
+                      `subtitle_tracks_json` TEXT NOT NULL,
                       PRIMARY KEY(`id`)
                     )
                     """.trimIndent()
                 )
 
-                // Step 2: Insert distinct rows by url; keep the latest detectedAt per url.
+                // Step 2: Copy deduplicated rows — latest detected_at per url.
                 database.execSQL(
                     """
                     INSERT OR IGNORE INTO `detected_streams_new`
-                    SELECT id, url, pageUrl, MAX(detectedAt) AS detectedAt, status, error,
-                           variants, audio_tracks, subtitle_tracks
+                    SELECT id, url, page_url, MAX(detected_at), status, error,
+                           variants_json, audio_tracks_json, subtitle_tracks_json
                     FROM `detected_streams`
                     GROUP BY url
                     """.trimIndent()
@@ -63,6 +71,12 @@ abstract class BridgeDatabase : RoomDatabase() {
                 // Step 3: Swap tables.
                 database.execSQL("DROP TABLE `detected_streams`")
                 database.execSQL("ALTER TABLE `detected_streams_new` RENAME TO `detected_streams`")
+
+                // Step 4: Named unique index, matching @Index(unique = true).
+                database.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_detected_streams_url` " +
+                        "ON `detected_streams`(`url`)"
+                )
             }
         }
 

@@ -248,4 +248,67 @@ class PairingManagerTest {
         assertEquals(5, nonces.size)
         assertEquals(5, nonces.distinct().size)
     }
+
+    // ── getPendingNonce / adoptClientNonce (Phase 1a) ──
+
+    @Test
+    fun `getPendingNonce returns nonce only while pending`() {
+        // Nothing issued — no pending nonce
+        org.junit.Assert.assertNull(manager.getPendingNonce())
+
+        val nonce = manager.generateNonce()
+        assertEquals(nonce, manager.getPendingNonce())
+
+        // Approved → no longer pending
+        manager.approveNonce(nonce)
+        org.junit.Assert.assertNull(manager.getPendingNonce())
+
+        // Consumed → still not pending
+        manager.validateAndConsume(nonce)
+        org.junit.Assert.assertNull(manager.getPendingNonce())
+    }
+
+    @Test
+    fun `getPendingNonce returns null after expiry`() {
+        val shortLived = PairingManager(nonceExpiryMs = 50L)
+        val nonce = shortLived.generateNonce()
+        assertEquals(nonce, shortLived.getPendingNonce())
+        Thread.sleep(100)
+        org.junit.Assert.assertNull(shortLived.getPendingNonce())
+    }
+
+    @Test
+    fun `adoptClientNonce adopts new candidate as pending without approving`() {
+        org.junit.Assert.assertTrue(manager.adoptClientNonce("client-nonce-after-restart"))
+        assertEquals("client-nonce-after-restart", manager.getPendingNonce())
+        // Not approved: /pair must still fail without explicit user approval
+        org.junit.Assert.assertFalse(manager.validateAndConsume("client-nonce-after-restart"))
+    }
+
+    @Test
+    fun `adoptClientNonce rejects blank input`() {
+        org.junit.Assert.assertFalse(manager.adoptClientNonce(""))
+        org.junit.Assert.assertFalse(manager.adoptClientNonce("   "))
+        org.junit.Assert.assertNull(manager.getPendingNonce())
+    }
+
+    @Test
+    fun `adopted nonce is fully pairable after explicit approval`() {
+        manager.adoptClientNonce("restart-nonce")
+        assertTrue(manager.approveNonce("restart-nonce"))
+        assertTrue(manager.validateAndConsume("restart-nonce"))
+        org.junit.Assert.assertNull(manager.getPendingNonce())
+    }
+
+    @Test
+    fun `adoptClientNonce after consume starts a fresh pending cycle`() {
+        val first = manager.generateNonce()
+        manager.approveNonce(first)
+        manager.validateAndConsume(first)
+        org.junit.Assert.assertNull(manager.getPendingNonce())
+
+        // App restarted; extension still holds its nonce — adopt it as pending.
+        assertTrue(manager.adoptClientNonce("old-extension-nonce"))
+        assertEquals("old-extension-nonce", manager.getPendingNonce())
+    }
 }

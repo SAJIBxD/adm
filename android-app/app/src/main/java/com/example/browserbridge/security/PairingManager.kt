@@ -83,6 +83,44 @@ class PairingManager(private val nonceExpiryMs: Long = 5 * 60 * 1000L) {
     }
 
     /**
+     * The nonce currently awaiting user approval, or null if there is none
+     * (no nonce issued, already approved/consumed, or expired).
+     *
+     * Expiry is checked lazily here — same pattern as [approveNonce] and
+     * [validateAndConsume] — so an expired nonce is transitioned to EXPIRED
+     * and stops presenting as pending (no approval notification for a nonce
+     * the user can no longer approve).
+     */
+    @Synchronized
+    fun getPendingNonce(): String? {
+        if (nonceState != NonceState.PENDING_APPROVAL) return null
+        if (isNonceExpired()) {
+            nonceState = NonceState.EXPIRED
+            return null
+        }
+        return currentNonce
+    }
+
+    /**
+     * Accepts a client-presented nonce as the new pairing candidate when no nonce is
+     * currently pending. Called by /pair/init when the client's nonce does not match the
+     * pending one (e.g. after an app restart, where the client kept its old nonce).
+     *
+     * The adopted nonce enters PENDING_APPROVAL — it still requires explicit user approval
+     * before /pair succeeds. It is never auto-approved by this call.
+     *
+     * @return true if the client nonce was adopted as the new pending nonce
+     */
+    @Synchronized
+    fun adoptClientNonce(clientNonce: String): Boolean {
+        if (clientNonce.isBlank()) return false
+        currentNonce = clientNonce
+        nonceCreatedAt = System.currentTimeMillis()
+        nonceState = NonceState.PENDING_APPROVAL
+        return true
+    }
+
+    /**
      * Rejects the current pending nonce, transitioning it to EXPIRED.
      */
     @Synchronized
@@ -144,10 +182,10 @@ class PairingManager(private val nonceExpiryMs: Long = 5 * 60 * 1000L) {
 
     /**
      * Constant-time comparison between two strings to prevent timing attacks.
+     * MessageDigest.isEqual itself is length-safe — no early length check.
      */
     private fun constantTimeEquals(a: String?, b: String?): Boolean {
         if (a == null || b == null) return false
-        if (a.length != b.length) return false
         return MessageDigest.isEqual(
             a.toByteArray(Charsets.UTF_8),
             b.toByteArray(Charsets.UTF_8)
