@@ -18,6 +18,8 @@
   const tracked = new Map();
   const listened = new WeakSet();
   let layer = null;
+  let fallback = null;   // { overlay, btn } — shown when an HLS playlist was captured
+                          // but no reachable <video> element was found in this frame
 
   // ── CSS (injected once into page head) ───────────────────────────────────────────
   function ensureStyles() {
@@ -51,6 +53,14 @@
         }
         .hls-bridge-btn:hover .hls-bridge-label,
         .hls-bridge-btn.queued .hls-bridge-label {
+          max-width: 90px; opacity: 1; padding-left: 7px;
+        }
+        /* Page-level fallback button: fixed to the viewport corner, label always shown */
+        .hls-bridge-overlay.fallback { display: block; }
+        .hls-bridge-overlay.fallback .hls-bridge-btn {
+          position: fixed; top: auto; left: auto; right: 16px; bottom: 16px;
+        }
+        .hls-bridge-overlay.fallback .hls-bridge-label {
           max-width: 90px; opacity: 1; padding-left: 7px;
         }
       `;
@@ -131,18 +141,18 @@
   }
 
   // ── Download action: queue a download job on the Android app ─────────────────────
-  function startDownload(video, btn) {
+  /** Shared queue logic for both the per-video button and the page-level fallback. */
+  function queueDownload(target, btn, onSettle) {
     const label = btn.querySelector('.hls-bridge-label');
     const flash = (text, cls, ms = 1500) => {
       btn.classList.remove('queued');
       if (cls) btn.classList.add(cls);
       if (label) label.textContent = text;
-      setTimeout(() => { btn.classList.remove(cls); updateBadge(video); }, ms);
+      setTimeout(() => { btn.classList.remove(cls); if (onSettle) onSettle(); }, ms);
     };
 
-    const target = downloadableUrlFor(video);
     if (!target) {
-      btn.title = 'No downloadable stream detected on this video yet';
+      btn.title = 'No downloadable stream detected on this page yet';
       flash('No stream', null);
       return;
     }
@@ -154,6 +164,34 @@
         btn.title = `Download failed: ${resp?.error || 'no response'}`;
       }
     });
+  }
+
+  function startDownload(video, btn) {
+    queueDownload(downloadableUrlFor(video), btn, () => updateBadge(video));
+  }
+
+  /** Page-level fallback button: an HLS playlist was captured in this frame, but no
+   *  <video> element is reachable here (closed shadow root, late-mount, etc.). */
+  function buildFallback() {
+    const host = ensureLayer();
+    if (!host) return;
+    const overlay = document.createElement('div');
+    overlay.className = OVERLAY_CLASS + ' fallback';
+
+    const btn = document.createElement('button');
+    btn.className = BTN_CLASS + ' active';
+    btn.type = 'button';
+    btn.title = 'HLS stream detected on this page — tap to queue the download';
+    btn.innerHTML = '<span class="hls-bridge-icon">⬇</span><span class="hls-bridge-label">Download</span>';
+    btn.addEventListener('click', () => queueDownload(lastCapturedM3u8 || null, btn));
+
+    overlay.appendChild(btn);
+    host.appendChild(overlay);
+    fallback = { overlay, btn };
+  }
+
+  function dropFallback() {
+    if (fallback) { fallback.overlay.remove(); fallback = null; }
   }
 
   /**
@@ -251,6 +289,31 @@
     } catch (e) { console.error('[HLS Bridge CS] observer error:', e); }
   }
 
+  // ── Discovery timer: players that mount late (after document_idle, or inside
+  // shadow roots created after startup) are still found by a periodic re-scan.
+  // Also surfaces the page-level fallback button when a playlist was captured
+  // but no reachable <video> exists in this frame. ───────────────────────────────
+  const DISCOVERY_INTERVAL_MS = 1500;
+  const DISCOVERY_MAX_MS = 120000;
+  const discoveryStart = Date.now();
+
+  function discoveryTick() {
+    const root = document.body || document.documentElement;
+    if (root) scanContainer(root); // idempotent — setupVideo guards on `tracked`
+    if (fallback) {
+      // A substantial, reachable player (≥320×180) was found → its corner button
+      // supersedes the fallback. Small/absent videos keep the fallback visible.
+      const hasPlayer = [...tracked.keys()]
+        .some(v => v.clientWidth >= 320 && v.clientHeight >= 180);
+      if (hasPlayer) dropFallback();
+    } else if (tracked.size === 0 && lastCapturedM3u8 && !document.hidden) {
+      buildFallback();
+    }
+    if (tracked.size > 0 || Date.now() - discoveryStart < DISCOVERY_MAX_MS) {
+      setTimeout(discoveryTick, DISCOVERY_INTERVAL_MS);
+    }
+  }
+
   // ── Intercept fetch / XHR ─────────────────────────────────────────────────────────
   const capturedM3u8 = new Set();
   /** Most recent .m3u8 URL seen in this page (survives the flush-to-background). */
@@ -259,7 +322,12 @@
   function rememberUrl(url) {
     if (typeof url !== 'string' || !url) return;
     capturedM3u8.add(url);
-    if (/^https?:\/\//i.test(url) && /\.m3u8(?:[?#]|$)/i.test(url)) lastCapturedM3u8 = url;
+    if (/^https?:\/\//i.test(url) && /\.m3u8(?:[?#]|$)/i.test(url)) {
+      lastCapturedM3u8 = url;
+      // Playlist captured but no reachable <video> in this frame yet → show the
+      // fallback button now rather than waiting for the discovery tick.
+      if (tracked.size === 0 && !fallback && !document.hidden) buildFallback();
+    }
   }
 
   try {
@@ -316,6 +384,7 @@
 
   // ── Start ─────────────────────────────────────────────────────────────────────────
   observeAll();
+  discoveryTick(); // keep finding late-mount / shadow-DOM players + surface fallback
   requestAnimationFrame(tick);
   sendMsg({ type: 'cs_ready' });
   console.log('[HLS Bridge CS] Injected ✅ floating download buttons watching video elements & shadow DOM');
