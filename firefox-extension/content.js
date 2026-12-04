@@ -8,7 +8,6 @@
 
   const OVERLAY_CLASS = 'hls-bridge-overlay';
   const BTN_CLASS     = 'hls-bridge-btn';
-  const BADGE_CLASS   = 'hls-bridge-badge';
 
   // ── Safety wrapper: runs callback, catches ANY error without breaking the script ─
   function safe(fn) {
@@ -23,102 +22,139 @@
       style.id = 'hls-bridge-styles';
       style.textContent = `
         .hls-bridge-overlay {
-          position: absolute; top: 8px; right: 8px; z-index: 2147483647;
-          display: flex; gap: 6px; align-items: center; pointer-events: auto;
+          position: absolute; top: 10px; right: 10px; z-index: 2147483647;
+          pointer-events: auto;
         }
         .hls-bridge-btn {
-          display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px;
-          border-radius: 6px; border: none; cursor: pointer; font-size: 12px;
-          font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-          transition: transform .1s; box-shadow: 0 2px 8px rgba(0,0,0,.35); white-space: nowrap;
+          display: inline-flex; align-items: center; height: 34px; padding: 0 11px;
+          border-radius: 17px; border: 1px solid rgba(255,255,255,.18);
+          background: rgba(28,30,38,.88); color: #fff; cursor: pointer;
+          box-shadow: 0 2px 10px rgba(0,0,0,.4); white-space: nowrap;
+          font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          transition: background .15s;
         }
-        .hls-bridge-btn:hover { transform: scale(1.05); }
-        .hls-bridge-btn.active   { background: #38a169; color: #fff; }
-        .hls-bridge-btn.inactive { background: #4a5568; color: #fff; }
-        .hls-bridge-badge {
-          font-size: 10px; padding: 2px 6px; border-radius: 4px;
-          background: rgba(0,0,0,.55); color: #fff; white-space: nowrap;
-          max-width: 120px; overflow: hidden; text-overflow: ellipsis;
+        .hls-bridge-btn:hover { background: rgba(42,46,56,.95); }
+        .hls-bridge-btn.active { background: #2f855a; border-color: rgba(255,255,255,.25); }
+        .hls-bridge-btn.active:hover { background: #38a169; }
+        .hls-bridge-btn .hls-bridge-icon { font-size: 15px; }
+        .hls-bridge-btn .hls-bridge-label {
+          max-width: 0; opacity: 0; overflow: hidden;
+          transition: max-width .18s ease, opacity .14s ease;
+        }
+        .hls-bridge-btn:hover .hls-bridge-label,
+        .hls-bridge-btn.queued .hls-bridge-label {
+          max-width: 90px; opacity: 1; padding-left: 7px;
         }
       `;
       document.head.appendChild(style);
     } catch (e) { /* CSP may block style injection — continue anyway */ }
   }
 
-  // ── Build overlay DOM ─────────────────────────────────────────────────────────────
+  // ── Build overlay DOM: a single compact corner button on the video ───────────────
+  // The button anchors to the video's EXISTING parent — never re-parent the <video>,
+  // because host sites size the video from its original parent and moving it
+  // collapses the player (video shrinks to a thin strip).
   function buildOverlay(video) {
-    if (video.closest('.hls-bridge-wrapped')) return;
+    const host = video.parentElement;
+    if (!host) return;
+    if (host.querySelector(':scope > .' + OVERLAY_CLASS)) return; // already installed
 
-    let wrap = video.parentElement;
-    if (!wrap || wrap.classList.contains('hls-bridge-wrapped')) return;
-
-    // Try wrapping; if CSP forbids, attach to body as fallback
+    // Make the host the positioning reference, but only when it is static, so we
+    // don't disturb an already-positioned player container.
     try {
-      const w = document.createElement('div');
-      w.className = 'hls-bridge-wrapped';
-      w.style.position = 'relative';
-      wrap.insertBefore(w, video);
-      w.appendChild(video);
-      wrap = w;
+      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
     } catch (_) {}
 
     const overlay = document.createElement('div');
     overlay.className = OVERLAY_CLASS;
 
-    const badge = document.createElement('span');
-    badge.className = BADGE_CLASS;
-    badge.textContent = '⏳ Ready';
-    overlay.appendChild(badge);
-
     const btn = document.createElement('button');
-    btn.className = `${BTN_CLASS} inactive`;
-    btn.title = 'Open stream URL in new tab';
-    btn.innerHTML = '⬇ Download';
+    btn.className = BTN_CLASS;
+    btn.type = 'button';
+    btn.title = 'Download this video with the Android app';
+    btn.innerHTML = '<span class="hls-bridge-icon">⬇</span><span class="hls-bridge-label">Download</span>';
 
-    btn.addEventListener('click', () => {
-      const urls = collectVideoUrls(video);
-      if (urls.length > 0) window.open(urls[0], '_blank');
-    });
+    btn.addEventListener('click', () => startDownload(video, btn));
     overlay.appendChild(btn);
-    wrap.appendChild(overlay);
+    host.appendChild(overlay);
+  }
 
-    function reposition() {
-      try {
-        const rect = video.getBoundingClientRect();
-        if (rect.height === 0) return;
-        overlay.style.top     = (rect.top  + window.scrollY) + 'px';
-        overlay.style.right   = (window.innerWidth - rect.right + window.scrollX) + 'px';
-      } catch (_) {}
+  // ── Download action: queue a download job on the Android app ─────────────────────
+  function startDownload(video, btn) {
+    const label = btn.querySelector('.hls-bridge-label');
+    const flash = (text, cls, ms = 1500) => {
+      btn.classList.remove('queued');
+      if (cls) btn.classList.add(cls);
+      if (label) label.textContent = text;
+      setTimeout(() => { btn.classList.remove(cls); updateBadge(video); }, ms);
+    };
+
+    const target = downloadableUrlFor(video);
+    if (!target) {
+      btn.title = 'No downloadable stream detected on this video yet';
+      flash('No stream', null);
+      return;
     }
-    window.addEventListener('resize', reposition, true);
-    window.addEventListener('scroll',   reposition, true);
-    requestAnimationFrame(reposition);
+    sendMsg({ type: 'download_hls', url: target, pageUrl: location.href }, (resp) => {
+      if (resp && resp.ok) {
+        flash('Queued ✓', 'queued');
+      } else {
+        flash('Failed', 'queued');
+        btn.title = `Download failed: ${resp?.error || 'no response'}`;
+      }
+    });
+  }
+
+  /**
+   * Best downloadable URL for this video:
+   * 1. Most recent captured .m3u8 (covers blob/MSE players whose playlist is
+   *    loaded via fetch/XHR, not visible as video.src)
+   * 2. The video's own http(s) source (src / currentSrc / <source>)
+   */
+  function downloadableUrlFor(video) {
+    const recent = lastCapturedM3u8;
+    if (recent) return recent;
+    return collectVideoUrls(video).find(u => /^https?:\/\//i.test(u)) || null;
   }
 
   // ── Collect candidate URLs ────────────────────────────────────────────────────────
   function collectVideoUrls(video) {
     const urls = [];
-    if (video.src) urls.push(video.src);
+    if (video.currentSrc) urls.push(video.currentSrc);
+    if (video.src && video.src !== video.currentSrc) urls.push(video.src);
     video.querySelectorAll('source').forEach(s => { if (s.src) urls.push(s.src); });
     return urls;
   }
 
-  // ── Update badge based on state ───────────────────────────────────────────────────
-  function updateBadge(video) {
-    const wrap  = video.closest('.hls-bridge-wrapped');
-    if (!wrap) return;
-    const ovl  = wrap.querySelector(`.${OVERLAY_CLASS}`);
-    if (!ovl) return;
-    const badge = ovl.querySelector(`.${BADGE_CLASS}`);
-    const btn   = ovl.querySelector(`.${BTN_CLASS}`);
-    const urls  = collectVideoUrls(video);
-    const m3u8  = urls.find(u => /\.m3u8(?:[?#]|$)/i.test(u));
-    const blob  = urls.find(u => u.startsWith('blob:'));
+  /** Most downloadable candidate: .m3u8 playlist first, then blob (MSE), then anything. */
+  function bestVideoUrl(video) {
+    const urls = collectVideoUrls(video);
+    if (urls.length === 0) return null;
+    return urls.find(u => /\.m3u8(?:[?#]|$)/i.test(u))
+        || urls.find(u => u.startsWith('blob:'))
+        || urls[0];
+  }
 
-    if      (m3u8)  { badge.textContent = '🍒 HLS'; btn.className = `${BTN_CLASS} active`; }
-    else if (blob)  { badge.textContent = '▶ MSE';  btn.className = `${BTN_CLASS} active`; }
-    else if (urls.length) { badge.textContent = '▶ Video'; btn.className = `${BTN_CLASS} active`; }
-    else                { badge.textContent = '▶ Idle';  btn.className = `${BTN_CLASS} inactive`; }
+  // ── Update button state based on what the video is actually streaming ────────────
+  function updateBadge(video) {
+    const host = video.parentElement;
+    if (!host) return;
+    const btn = host.querySelector(`:scope > .${BTN_CLASS}`);
+    if (!btn) return;
+    const url = bestVideoUrl(video);
+    const cls = btn.className.split(' ').filter(c => c !== 'active');
+    if (url && /\.m3u8(?:[?#]|$)/i.test(url)) {
+      cls.push('active');
+      btn.title = 'HLS stream detected — tap to queue the download';
+    } else if (url) {
+      cls.push('active');
+      btn.title = url.startsWith('blob:')
+        ? 'MSE stream — tap to queue the download'
+        : 'Video source detected — tap to queue the download';
+    } else {
+      btn.title = 'No stream detected on this video yet';
+    }
+    btn.className = cls.join(' ');
   }
 
   // ── Set up one video ──────────────────────────────────────────────────────────────
@@ -174,6 +210,14 @@
 
   // ── Intercept fetch / XHR ─────────────────────────────────────────────────────────
   const capturedM3u8 = new Set();
+  /** Most recent .m3u8 URL seen in this page (survives the flush-to-background). */
+  let lastCapturedM3u8 = '';
+
+  function rememberUrl(url) {
+    if (typeof url !== 'string' || !url) return;
+    capturedM3u8.add(url);
+    if (/^https?:\/\//i.test(url) && /\.m3u8(?:[?#]|$)/i.test(url)) lastCapturedM3u8 = url;
+  }
 
   try {
     const _origFetch = window.fetch;
@@ -183,7 +227,7 @@
           const url = typeof args[0] === 'string' ? args[0]
                     : args[0] && typeof args[0].url  === 'string' ? args[0].url
                     : '';
-          if (url) capturedM3u8.add(url);
+          rememberUrl(url);
         } catch (_) {}
         return _origFetch.apply(this, args);
       };
@@ -194,7 +238,7 @@
     const _origXHR = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url, ...rest) {
       try {
-        if (typeof url === 'string') capturedM3u8.add(url);
+        rememberUrl(url);
       } catch (_) {}
       return _origXHR.call(this, method, url, ...rest);
     };
@@ -208,8 +252,15 @@
   }, 3000);
 
   // ── Background comms ──────────────────────────────────────────────────────────────
-  function sendMsg(request) {
-    try { chrome.runtime.sendMessage(request); } catch (_) {}
+  /** Send to background; optional callback receives the response (if any). */
+  function sendMsg(request, onResponse) {
+    try {
+      chrome.runtime.sendMessage(request, (resp) => {
+        if (typeof onResponse === 'function') {
+          try { onResponse(resp); } catch (_) {}
+        }
+      });
+    } catch (_) {}
   }
 
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
