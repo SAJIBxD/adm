@@ -1,5 +1,9 @@
 // ── HLS Bridge Content Script ─────────────────────────────────────────────────────
-// Injects a "Download" button above every <video> element as soon as it becomes visible.
+// Injects a floating "Download" button over every visible <video> element.
+// The button lives in a dedicated top-level layer on document.body and is
+// position:fixed, tracked to each video's bounding rect — the host page's own
+// DOM is never modified (no re-parenting, no style changes on player elements),
+// so the site's player layout and playback behaviour are untouched.
 // Also intercepts fetch/XHR to capture HLS URLs (even blob-based players).
 // Communicates with background.js via chrome.runtime.sendMessage only.
 
@@ -8,11 +12,12 @@
 
   const OVERLAY_CLASS = 'hls-bridge-overlay';
   const BTN_CLASS     = 'hls-bridge-btn';
+  const LAYER_ID      = 'hls-bridge-layer';
 
-  // ── Safety wrapper: runs callback, catches ANY error without breaking the script ─
-  function safe(fn) {
-    try { return fn(); } catch (e) { console.warn('[HLS Bridge CS] safe guard:', e.message); }
-  }
+  /** video element -> { overlay, btn, rectKey, visible } */
+  const tracked = new Map();
+  const listened = new WeakSet();
+  let layer = null;
 
   // ── CSS (injected once into page head) ───────────────────────────────────────────
   function ensureStyles() {
@@ -21,15 +26,18 @@
       const style = document.createElement('style');
       style.id = 'hls-bridge-styles';
       style.textContent = `
+        #hls-bridge-layer { display: contents; }
         .hls-bridge-overlay {
-          position: absolute; top: 10px; right: 10px; z-index: 2147483647;
-          pointer-events: auto;
+          position: fixed; top: 0; left: 0; z-index: 2147483647;
+          pointer-events: none; display: none;
         }
         .hls-bridge-btn {
+          position: absolute; top: 10px; right: 10px;
           display: inline-flex; align-items: center; height: 34px; padding: 0 11px;
           border-radius: 17px; border: 1px solid rgba(255,255,255,.18);
           background: rgba(28,30,38,.88); color: #fff; cursor: pointer;
           box-shadow: 0 2px 10px rgba(0,0,0,.4); white-space: nowrap;
+          pointer-events: auto;
           font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
           transition: background .15s;
         }
@@ -50,21 +58,25 @@
     } catch (e) { /* CSP may block style injection — continue anyway */ }
   }
 
-  // ── Build overlay DOM: a single compact corner button on the video ───────────────
-  // The button anchors to the video's EXISTING parent — never re-parent the <video>,
-  // because host sites size the video from its original parent and moving it
-  // collapses the player (video shrinks to a thin strip).
-  function buildOverlay(video) {
-    const host = video.parentElement;
-    if (!host) return;
-    if (host.querySelector(':scope > .' + OVERLAY_CLASS)) return; // already installed
-
-    // Make the host the positioning reference, but only when it is static, so we
-    // don't disturb an already-positioned player container.
+  // ── Shared top-level layer that hosts the floating buttons ───────────────────────
+  // display:contents gives it no box, so it can never affect the page's layout.
+  function ensureLayer() {
+    if (layer && layer.isConnected) return layer;
     try {
-      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
-    } catch (_) {}
+      layer = document.getElementById(LAYER_ID);
+      if (!layer) {
+        layer = document.createElement('div');
+        layer.id = LAYER_ID;
+        (document.body || document.documentElement).appendChild(layer);
+      }
+    } catch (_) { layer = null; }
+    return layer;
+  }
 
+  // ── Build one floating button; state is tracked per video ────────────────────────
+  function buildOverlay(video) {
+    const host = ensureLayer();
+    if (!host) return null;
     const overlay = document.createElement('div');
     overlay.className = OVERLAY_CLASS;
 
@@ -73,10 +85,49 @@
     btn.type = 'button';
     btn.title = 'Download this video with the Android app';
     btn.innerHTML = '<span class="hls-bridge-icon">⬇</span><span class="hls-bridge-label">Download</span>';
-
     btn.addEventListener('click', () => startDownload(video, btn));
+
     overlay.appendChild(btn);
     host.appendChild(overlay);
+    return { overlay, btn, rectKey: '', visible: false };
+  }
+
+  // ── Keep the button glued to the video's on-screen rect (reads only, no writes) ──
+  function positionOverlay(video, state) {
+    const r = video.getBoundingClientRect();
+    const visible = r.width > 60 && r.height > 40 &&
+      r.bottom > 0 && r.top < window.innerHeight &&
+      r.right > 0 && r.left < window.innerWidth;
+    const key = Math.round(r.left) + ',' + Math.round(r.top) + ',' +
+                Math.round(r.width) + ',' + Math.round(r.height);
+    if (key === state.rectKey && visible === state.visible) return; // skip redundant writes
+    state.rectKey = key;
+    state.visible = visible;
+    if (visible) {
+      state.overlay.style.display = 'block';
+      state.overlay.style.left   = Math.round(r.left) + 'px';
+      state.overlay.style.top    = Math.round(r.top) + 'px';
+      state.overlay.style.width  = Math.round(r.width) + 'px';
+      state.overlay.style.height = Math.round(r.height) + 'px';
+    } else {
+      state.overlay.style.display = 'none';
+    }
+  }
+
+  // ── Per-frame tracking loop (cheap: rect reads only, skips unchanged writes) ─────
+  function tick() {
+    if (!document.hidden && tracked.size > 0) {
+      tracked.forEach((state, video) => {
+        if (!video.isConnected || !state.overlay.isConnected) {
+          state.overlay.remove();
+          tracked.delete(video);
+          if (video.isConnected) setupVideo(video); // layer wiped by page — rebuild
+          return;
+        }
+        positionOverlay(video, state);
+      });
+    }
+    requestAnimationFrame(tick);
   }
 
   // ── Download action: queue a download job on the Android app ─────────────────────
@@ -137,10 +188,9 @@
 
   // ── Update button state based on what the video is actually streaming ────────────
   function updateBadge(video) {
-    const host = video.parentElement;
-    if (!host) return;
-    const btn = host.querySelector(`:scope > .${BTN_CLASS}`);
-    if (!btn) return;
+    const state = tracked.get(video);
+    if (!state) return;
+    const btn = state.btn;
     const url = bestVideoUrl(video);
     const cls = btn.className.split(' ').filter(c => c !== 'active');
     if (url && /\.m3u8(?:[?#]|$)/i.test(url)) {
@@ -159,24 +209,17 @@
 
   // ── Set up one video ──────────────────────────────────────────────────────────────
   function setupVideo(video) {
-    if (video.dataset.hlsBridgeInstalled) return;
-    video.dataset.hlsBridgeInstalled = '1';
-    buildOverlay(video);
-    setTimeout(() => updateBadge(video), 50);
-    ['playing', 'canplay', 'timeupdate'].forEach(evt => {
-      video.addEventListener(evt, () => updateBadge(video), true);
-    });
-    // Cleanup when removed from DOM
-    try {
-      new MutationObserver(mutations => {
-        mutations.forEach(m => {
-          if (!m.target.parentElement && m.target === video) {
-            delete video.dataset.hlsBridgeInstalled;
-            mo.disconnect();
-          }
-        });
-      }).observe(document.body || document.documentElement, { childList: true, subtree: true });
-    } catch (_) {}
+    if (tracked.has(video)) return;
+    const state = buildOverlay(video);
+    if (!state) return;
+    tracked.set(video, state);
+    positionOverlay(video, state);
+    if (!listened.has(video)) {
+      listened.add(video);
+      ['playing', 'canplay', 'timeupdate'].forEach(evt => {
+        video.addEventListener(evt, () => updateBadge(video), true);
+      });
+    }
   }
 
   // ── Walk a container (including shadow roots) ─────────────────────────────────────
@@ -273,6 +316,7 @@
 
   // ── Start ─────────────────────────────────────────────────────────────────────────
   observeAll();
+  requestAnimationFrame(tick);
   sendMsg({ type: 'cs_ready' });
-  console.log('[HLS Bridge CS] Injected ✅ watching video elements & shadow DOM');
+  console.log('[HLS Bridge CS] Injected ✅ floating download buttons watching video elements & shadow DOM');
 })();
