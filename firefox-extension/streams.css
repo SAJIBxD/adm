@@ -38,7 +38,7 @@ body {
   word-break: break-all;
 }
 
-/* ── Stream cards ─────────────────────────────────────────────────────────── */
+/* ── Stream cards / quality rows ────────────────────────────────────────────── */
 .stream-list { display: flex; flex-direction: column; gap: 10px; }
 
 .stream-card {
@@ -46,59 +46,60 @@ body {
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
-  padding: 11px 12px;
-  display: flex;
-  flex-direction: column;
+  overflow: hidden;
+}
+
+/* One row per quality rendition.
+   grid: icon | size+parts | url+name (flex) | resolution+duration | download */
+.q-row {
+  display: grid;
+  grid-template-columns: 20px 92px minmax(0, 1fr) 118px auto;
+  align-items: center;
   gap: 10px;
+  padding: 9px 12px;
+}
+.q-row + .q-row { border-top: 1px solid var(--color-border); }
+
+.q-icon {
+  display: flex; align-items: center;
+  color: var(--color-muted);
 }
 
-.stream-head { display: flex; align-items: flex-start; gap: 8px; }
-.stream-info { flex: 1; min-width: 0; }
+.q-summary { display: flex; flex-direction: column; gap: 1px; }
+.q-size  { font-size: 13px; font-weight: 600; }
+.q-parts { font-size: 11px; color: var(--color-muted); }
 
-.stream-url {
+.q-id { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.q-url {
   font-size: 11px; font-family: "SF Mono", Menlo, monospace;
-  color: var(--color-primary); word-break: break-all; line-height: 1.45;
+  color: var(--color-primary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.q-name {
+  font-size: 13px; font-weight: 700;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
-.stream-meta {
-  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px;
-}
-.pill {
-  font-size: 10px; padding: 1px 7px; border-radius: 10px;
-  background: #edf2f7; color: var(--color-muted); font-weight: 600;
-}
-.pill.hls { background: #fed7d7; color: #c53030; }
-.pill.ok { background: #c6f6d5; color: #276749; }
-.pill.bad { background: #fed7d7; color: #c53030; }
+.q-facts { display: flex; flex-direction: column; gap: 1px; font-size: 11px; color: var(--color-muted); }
+.q-unknown { opacity: .6; }
 
-/* ── Quality options ──────────────────────────────────────────────────────── */
-.variants { display: flex; flex-direction: column; gap: 6px; }
-.variants-label {
-  font-size: 10px; font-weight: 600; color: var(--color-muted);
-  text-transform: uppercase; letter-spacing: .04em;
+.q-note {
+  padding: 10px 12px; font-size: 11px; color: var(--color-muted);
+  border-top: 1px solid var(--color-border);
 }
+.q-note.error { color: var(--color-error); }
 
-.variant-row {
-  display: flex; align-items: center; gap: 8px;
-  border: 1px solid var(--color-border); border-radius: 6px;
-  padding: 7px 9px; background: #fafbfc;
-}
-.variant-label { flex: 1; min-width: 0; font-size: 12px; font-weight: 600; }
-.variant-detail { font-size: 10px; color: var(--color-muted); font-weight: 400; margin-top: 1px; }
-
+/* ── Buttons ────────────────────────────────────────────────────────────────── */
 .btn {
   border: none; border-radius: 6px; cursor: pointer;
   padding: 6px 11px; font-size: 12px; font-weight: 600;
   transition: opacity .15s, background .15s;
 }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
-.btn-download { background: var(--color-success); color: #fff; flex-shrink: 0; }
+.btn-download { background: var(--color-success); color: #fff; }
 .btn-download:hover:not(:disabled) { opacity: .88; }
-.btn-primary { background: var(--color-primary); color: #fff; }
-.btn-primary:hover:not(:disabled) { background: var(--color-primary-hover); }
 
-.default-download-row { display: flex; justify-content: flex-end; }
-
+/* ── Empty / response ──────────────────────────────────────────────────────── */
 .empty {
   text-align: center; color: var(--color-muted); font-size: 12px;
   padding: 28px 12px; border: 1px dashed var(--color-border);
@@ -116,4 +117,10 @@ body {
 @media (max-width: 480px) {
   .container { padding: 14px 12px 24px; }
   .page-header h1 { font-size: 17px; }
+  .q-row {
+    display: flex; flex-wrap: wrap; gap: 6px 10px;
+  }
+  .q-id { order: 1; flex: 1 1 100%; }
+  .q-facts { order: 2; }
+  .btn-download { order: 3; align-self: center; }
 }

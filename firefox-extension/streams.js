@@ -4,12 +4,16 @@
 // Opened by the floating button (or the popup) for one browser tab. Lists the
 // HLS videos the extension detected for that tab. The background script groups
 // related playlists (master + its child media playlists + audio/subtitle
-// renditions) into one entry per video; each entry shows aggregated quality
-// options and the available audio/subtitle tracks.
-// The quality section is informational; Android picks the best variant on download.
-// Each video entry has a single "Download best quality" button that queues the job.
-// Downloading the entry's primary URL (the master, when present) lets Android
-// choose the highest-bandwidth rendition.
+// renditions) into one entry per video.
+//
+// Each video is one card of rows — one row per quality rendition. A row shows
+// exactly: the rendition's approximate total size and part count, its playlist
+// URL (truncated) with the file name, resolution, duration, and a download
+// button that queues that rendition on the Android device.
+//
+// Duration + part count are shared across every rendition of a video; they are
+// read from ONE media playlist (see stream-meta.js). A rendition's size is
+// that duration × the rendition's bitrate.
 
 const streamList = document.getElementById('streamList');
 const pageSubtitle = document.getElementById('pageSubtitle');
@@ -53,26 +57,10 @@ function sendToBackground(request, timeoutMs = 6000) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-function fmtTime(ts) {
-  if (!ts) return '';
-  const diff = Date.now() - ts;
-  if (diff < 5000) return 'just now';
-  if (diff < 60_000) return `${Math.floor(diff / 1000)}s ago`;
-  if (diff < 3600_000) return `${Math.floor(diff / 60_000)}m ago`;
-  return new Date(ts).toLocaleTimeString();
-}
-
 function fmtBitrate(bps) {
   if (!bps) return '';
   if (bps >= 1_000_000) return (bps / 1_000_000).toFixed(1) + ' Mbps';
   return Math.round(bps / 1000) + ' kbps';
-}
-
-function qualityLabel(v, index, total) {
-  if (v.resolution) return v.resolution;
-  const rate = v.averageBandwidth || v.bandwidth;
-  if (rate) return fmtBitrate(rate);
-  return total > 1 ? `Quality ${index + 1}` : 'Default quality';
 }
 
 function setResponse(text, mode = '') {
@@ -80,24 +68,18 @@ function setResponse(text, mode = '') {
   responseArea.className = 'response-area' + (mode ? ' ' + mode : '');
 }
 
-// ── Rendering ─────────────────────────────────────────────────────────────────
+// ── Downloads ─────────────────────────────────────────────────────────────────
 
-function buildPill(text, cls) {
-  const span = document.createElement('span');
-  span.className = 'pill' + (cls ? ' ' + cls : '');
-  span.textContent = text;
-  return span;
-}
-
-function downloadButton(streamUrl, label) {
+function downloadButton(streamUrl) {
   const btn = document.createElement('button');
   btn.className = 'btn btn-download';
+  btn.title = 'Download this quality';
   const state = jobState.get(streamUrl);
   if (state === 'done') {
     btn.disabled = true;
     btn.textContent = '✓ Queued';
   } else {
-    btn.textContent = label;
+    btn.textContent = '⬇';
   }
   btn.addEventListener('click', () => queueDownload(btn, streamUrl));
   return btn;
@@ -105,7 +87,7 @@ function downloadButton(streamUrl, label) {
 
 function queueDownload(btn, streamUrl) {
   btn.disabled = true;
-  btn.textContent = 'Queuing…';
+  btn.textContent = '…';
   setResponse('');
   sendToBackground({
     type: 'download_hls',
@@ -119,33 +101,139 @@ function queueDownload(btn, streamUrl) {
     } else {
       jobState.set(streamUrl, 'failed');
       btn.disabled = false;
-      btn.textContent = '⬇ Retry';
+      btn.textContent = '⬇';
       setResponse('Download failed: ' + (resp?.error || 'unknown error'), 'error');
     }
   });
 }
 
-function renderVariant(variant, index, total) {
+// ── Row rendering ─────────────────────────────────────────────────────────────
+
+function filmIcon() {
+  // Static SVG built via DOM (no innerHTML) — film reel with play triangle.
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('aria-hidden', 'true');
+  const ring = document.createElementNS(svgNS, 'circle');
+  ring.setAttribute('cx', '8');
+  ring.setAttribute('cy', '8');
+  ring.setAttribute('r', '7');
+  ring.setAttribute('fill', 'none');
+  ring.setAttribute('stroke', 'currentColor');
+  ring.setAttribute('stroke-width', '1.5');
+  const play = document.createElementNS(svgNS, 'path');
+  play.setAttribute('d', 'M6.4 5.1l4.8 2.9-4.8 2.9z');
+  play.setAttribute('fill', 'currentColor');
+  svg.appendChild(ring);
+  svg.appendChild(play);
+  return svg;
+}
+
+function buildRow(variant, total) {
   const row = document.createElement('div');
-  row.className = 'variant-row';
+  row.className = 'q-row';
 
-  const label = document.createElement('div');
-  label.className = 'variant-label';
-  label.textContent = qualityLabel(variant, index, total);
+  const icon = document.createElement('span');
+  icon.className = 'q-icon';
+  icon.appendChild(filmIcon());
+  row.appendChild(icon);
 
-  const details = [];
-  if (variant.resolution && (variant.averageBandwidth || variant.bandwidth)) {
-    details.push(fmtBitrate(variant.averageBandwidth || variant.bandwidth));
+  // Column 2 — approximate size + part count (shared across renditions).
+  const summary = document.createElement('div');
+  summary.className = 'q-summary';
+  const sizeEl = document.createElement('div');
+  sizeEl.className = 'q-size';
+  sizeEl.textContent = '—';
+  const partsEl = document.createElement('div');
+  partsEl.className = 'q-parts';
+  partsEl.textContent = '…';
+  summary.appendChild(sizeEl);
+  summary.appendChild(partsEl);
+  row.appendChild(summary);
+
+  // Column 3 — truncated playlist URL, file name below it.
+  const idEl = document.createElement('div');
+  idEl.className = 'q-id';
+  const urlEl = document.createElement('div');
+  urlEl.className = 'q-url';
+  urlEl.textContent = formatTruncatedUrl(variant.url);
+  urlEl.title = variant.url;
+  const nameEl = document.createElement('div');
+  nameEl.className = 'q-name';
+  nameEl.textContent = baseName(variant.url) || 'stream';
+  idEl.appendChild(urlEl);
+  idEl.appendChild(nameEl);
+  row.appendChild(idEl);
+
+  // Column 4 — resolution + duration facts.
+  const facts = document.createElement('div');
+  facts.className = 'q-facts';
+  const rate = variant.averageBandwidth || variant.bandwidth;
+  if (variant.resolution || rate) {
+    const resLine = document.createElement('div');
+    resLine.textContent = 'Resolution: ' +
+      (variant.resolution || (rate ? fmtBitrate(rate) : '—'));
+    facts.appendChild(resLine);
   }
-  if (details.length) {
-    const detailEl = document.createElement('div');
-    detailEl.className = 'variant-detail';
-    detailEl.textContent = details.join(' · ');
-    label.appendChild(detailEl);
+  const durLine = document.createElement('div');
+  durLine.textContent = 'Duration: …';
+  facts.appendChild(durLine);
+  row.appendChild(facts);
+
+  // Column 5 — download this rendition.
+  // A master rendition's URL is that quality's media playlist, so posting it
+  // makes Android download exactly this quality. For a bare media playlist
+  // the single row downloads the stream itself.
+  if (variant.url && (variant.resolution || variant.bandwidth || variant.averageBandwidth || total === 1)) {
+    row.appendChild(downloadButton(variant.url));
   }
 
-  row.appendChild(label);
-  return row;
+  return { row, sizeEl, partsEl, durationEl: durLine };
+}
+
+function fillRowMeta(parts, meta, variant) {
+  const sizeText = meta ? formatApproxSize(variantBytes(meta, variant)) : '';
+  parts.sizeEl.textContent = sizeText || '—';
+  parts.partsEl.textContent = meta ? `${meta.parts} parts` : '—';
+  const dur = meta ? formatDuration(meta.durationSeconds) : '';
+  parts.durationEl.textContent = dur ? `Duration: ${dur}` : 'Duration: —';
+  if (!dur) parts.durationEl.classList.add('q-unknown');
+}
+
+function renderGroup(stream) {
+  const card = document.createElement('div');
+  card.className = 'stream-card';
+
+  const variants = (Array.isArray(stream.variants) ? stream.variants : [])
+    .filter(v => v && v.url);
+  const rows = variants.map(v => buildRow(v, variants.length));
+  for (const r of rows) card.appendChild(r.row);
+
+  if (variants.length === 0) {
+    const note = document.createElement('div');
+    note.className = 'q-note';
+    note.textContent = stream.status === 'analyzing'
+      ? 'Analyzing qualities on your Android device…'
+      : (stream.status === 'failed' ? 'No qualities found for this stream.' : 'Waiting for stream details…');
+    card.appendChild(note);
+  }
+  if (stream.error) {
+    const err = document.createElement('div');
+    err.className = 'q-note error';
+    err.textContent = stream.error;
+    card.appendChild(err);
+  }
+
+  // One playlist fetch per video supplies the shared duration + part count;
+  // each row's size is then duration × that rendition's bitrate.
+  fetchHlsMeta(stream).then(meta => {
+    variants.forEach((v, i) => fillRowMeta(rows[i], meta, v));
+  });
+
+  return card;
 }
 
 function renderStreams(streams) {
@@ -157,99 +245,7 @@ function renderStreams(streams) {
     streamList.appendChild(empty);
     return;
   }
-
-  for (const stream of streams) {
-    const card = document.createElement('div');
-    card.className = 'stream-card';
-
-    // Head: URL + status pills
-    const head = document.createElement('div');
-    head.className = 'stream-head';
-    const info = document.createElement('div');
-    info.className = 'stream-info';
-
-    const urlEl = document.createElement('div');
-    urlEl.className = 'stream-url';
-    urlEl.textContent = stream.url;
-    info.appendChild(urlEl);
-
-    const meta = document.createElement('div');
-    meta.className = 'stream-meta';
-    meta.appendChild(buildPill('HLS', 'hls'));
-    if (stream.status === 'analyzed') meta.appendChild(buildPill('Analyzed', 'ok'));
-    else if (stream.status === 'failed') meta.appendChild(buildPill('Analysis failed', 'bad'));
-    else if (stream.status) meta.appendChild(buildPill(stream.status));
-    if (stream.detectedAt) meta.appendChild(buildPill(fmtTime(stream.detectedAt)));
-    const audioCount = Array.isArray(stream.audioTracks) ? stream.audioTracks.length : 0;
-    const subCount = Array.isArray(stream.subtitleTracks) ? stream.subtitleTracks.length : 0;
-    if (audioCount) meta.appendChild(buildPill(`${audioCount} audio`));
-    if (subCount) meta.appendChild(buildPill(`${subCount} subtitles`));
-    if (stream.memberCount && stream.memberCount > 1) {
-      meta.appendChild(buildPill(`${stream.memberCount} playlists grouped`, 'ok'));
-    }
-    info.appendChild(meta);
-    head.appendChild(info);
-    card.appendChild(head);
-
-    if (stream.error) {
-      const err = document.createElement('div');
-      err.className = 'pill bad';
-      err.style.alignSelf = 'flex-start';
-      err.textContent = stream.error;
-      card.appendChild(err);
-    }
-
-    // Quality options
-    const variants = Array.isArray(stream.variants) ? stream.variants.filter(v => v && v.url) : [];
-    if (variants.length > 0) {
-      const section = document.createElement('div');
-      section.className = 'variants';
-      const label = document.createElement('div');
-      label.className = 'variants-label';
-      label.textContent = 'Quality';
-      section.appendChild(label);
-      variants.forEach((v, i) => section.appendChild(renderVariant(v, i, variants.length)));
-      card.appendChild(section);
-    } else if (stream.status === 'analyzing') {
-      const note = document.createElement('div');
-      note.className = 'variant-detail';
-      note.textContent = 'Analyzing qualities on your Android device…';
-      card.appendChild(note);
-    }
-
-    // Audio + subtitle renditions (from the master's EXT-X-MEDIA tracks)
-    const renderTrackList = (title, tracks, defaultName) => {
-      if (!tracks.length) return;
-      const section = document.createElement('div');
-      section.className = 'variants';
-      const label = document.createElement('div');
-      label.className = 'variants-label';
-      label.textContent = title;
-      section.appendChild(label);
-      for (const t of tracks) {
-        const row = document.createElement('div');
-        row.className = 'variant-row';
-        const nameEl = document.createElement('div');
-        nameEl.className = 'variant-label';
-        nameEl.textContent = (t.name || defaultName) +
-          (t.language ? ` (${t.language})` : '') +
-          (t.default ? ' · default' : '');
-        row.appendChild(nameEl);
-        section.appendChild(row);
-      }
-      card.appendChild(section);
-    };
-    renderTrackList('Audio tracks', Array.isArray(stream.audioTracks) ? stream.audioTracks : [], 'Audio');
-    renderTrackList('Subtitles', Array.isArray(stream.subtitleTracks) ? stream.subtitleTracks : [], 'Subtitles');
-
-    // Default download (whole stream / highest quality)
-    const row = document.createElement('div');
-    row.className = 'default-download-row';
-    row.appendChild(downloadButton(stream.url, '⬇ Download best quality'));
-    card.appendChild(row);
-
-    streamList.appendChild(card);
-  }
+  for (const stream of streams) streamList.appendChild(renderGroup(stream));
 }
 
 // ── Load + polling ────────────────────────────────────────────────────────────
