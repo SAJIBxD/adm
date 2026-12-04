@@ -219,6 +219,21 @@ function storeRequestHeaders(requestId, headers) {
   }
 }
 
+/**
+ * Rank an HLS playlist URL for download selection:
+ *   3 = master playlist (contains all qualities/renditions)
+ *   2 = media/variant playlist (a single video rendition)
+ *   1 = audio-only rendition playlist
+ * A master is preferred because Android can pick the best variant from it; an
+ * audio-only playlist would download no video at all.
+ */
+function rankHlsUrl(url) {
+  if (!url) return 0;
+  if (/\/(?:lang|audio|aud)\//i.test(url)) return 1;
+  if (/master\.m3u8|urlset/i.test(url)) return 3;
+  return 2;
+}
+
 /** Show a native browser notification when an HLS stream is detected. */
 function showDetectionNotification(url, status) {
   if (typeof chrome.notifications?.create !== 'function') return; // unavailable on some platforms
@@ -754,17 +769,25 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
       // Only streams from this tab qualify. An entry whose tab could not be
       // attributed (webRequest tabId -1 / cross-origin subframe) is allowed as a
       // fallback, but never another tab's stream — queueing the wrong video would
-      // be worse than showing no button.
+      // be worse than showing no button. Among candidates, prefer a master
+      // playlist over a single variant, and never an audio-only rendition.
       let best = null;
-      for (let i = displayedStreams.length - 1; i >= 0; i--) {
-        const s = displayedStreams[i];
-        if (tabId != null && s.tabId === tabId) { best = s.url; break; }
+      let bestScore = -1;
+      const consider = (s) => {
+        const score = rankHlsUrl(s.url);
+        if (score > bestScore || (score === bestScore && best === null)) {
+          bestScore = score;
+          best = s.url;
+        }
+      };
+      for (const s of displayedStreams) {
+        if (tabId != null && s.tabId === tabId) consider(s);
       }
       if (!best) {
         const last = displayedStreams[displayedStreams.length - 1];
-        if (last && (last.tabId == null || last.tabId < 0)) best = last.url;
+        if (last && (last.tabId == null || last.tabId < 0)) consider(last);
       }
-      console.log('[HLS Bridge] get_tab_stream for tab', tabId, '→', best || 'none');
+      console.log('[HLS Bridge] get_tab_stream for tab', tabId, '→', best || 'none', '(rank', bestScore + ')');
       wrapSend({ ok: true, body: { url: best } });
       return true;
     }
