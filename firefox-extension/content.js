@@ -20,6 +20,7 @@
   let layer = null;
   let fallback = null;   // { overlay, btn } — shown when an HLS playlist was captured
                           // but no reachable <video> element was found in this frame
+  let fallbackProbe = false; // guards the async get_tab_stream probe against overlap
 
   // ── CSS (injected once into page head) ───────────────────────────────────────────
   function ensureStyles() {
@@ -170,8 +171,9 @@
     queueDownload(downloadableUrlFor(video), btn, () => updateBadge(video));
   }
 
-  /** Page-level fallback button: an HLS playlist was captured in this frame, but no
-   *  <video> element is reachable here (closed shadow root, late-mount, etc.). */
+  /** Page-level fallback button: an HLS stream was detected for this tab but no
+   *  reachable <video> exists in the top frame (closed shadow root, cross-origin
+   *  player, or a playlist only visible to the background's webRequest). */
   function buildFallback() {
     const host = ensureLayer();
     if (!host) return;
@@ -183,7 +185,17 @@
     btn.type = 'button';
     btn.title = 'HLS stream detected on this page — tap to queue the download';
     btn.innerHTML = '<span class="hls-bridge-icon">⬇</span><span class="hls-bridge-label">Download</span>';
-    btn.addEventListener('click', () => queueDownload(lastCapturedM3u8 || null, btn));
+    btn.addEventListener('click', () => {
+      const local = lastCapturedM3u8 || null;
+      if (local) { queueDownload(local, btn); return; }
+      // Ask background for the URL it detected for this tab (webRequest-captured)
+      sendMsg({ type: 'get_tab_stream' }, (resp) => {
+        const url = resp && resp.body && resp.body.url;
+        if (url) queueDownload(url, btn);
+        else { btn.title = 'No downloadable stream detected on this page yet';
+               queueDownload(null, btn); }
+      });
+    });
 
     overlay.appendChild(btn);
     host.appendChild(overlay);
@@ -192,6 +204,16 @@
 
   function dropFallback() {
     if (fallback) { fallback.overlay.remove(); fallback = null; }
+  }
+
+  /** True when some reachable video is large enough to be the real player. Used
+   *  instead of `tracked.size === 0` so pages that keep a hidden/zero-size
+   *  <video> (ads, MSE scaffolding) still get the page-level fallback button. */
+  function hasSubstantialPlayer() {
+    for (const video of tracked.keys()) {
+      if (video.isConnected && video.clientWidth >= 240 && video.clientHeight >= 135) return true;
+    }
+    return false;
   }
 
   /**
@@ -301,13 +323,26 @@
     const root = document.body || document.documentElement;
     if (root) scanContainer(root); // idempotent — setupVideo guards on `tracked`
     if (fallback) {
-      // A substantial, reachable player (≥320×180) was found → its corner button
-      // supersedes the fallback. Small/absent videos keep the fallback visible.
-      const hasPlayer = [...tracked.keys()]
-        .some(v => v.clientWidth >= 320 && v.clientHeight >= 180);
-      if (hasPlayer) dropFallback();
-    } else if (tracked.size === 0 && lastCapturedM3u8 && !document.hidden) {
-      buildFallback();
+      // A substantial, reachable player was found → its corner button supersedes
+      // the fallback. Small/absent/hidden videos keep the fallback visible.
+      if (hasSubstantialPlayer()) dropFallback();
+    } else if (window.top === window && !hasSubstantialPlayer() && !document.hidden) {
+      // Top frame only (fallback lives in the page, not per-iframe). Show it when
+      // either this frame captured a playlist or background saw one for this tab
+      // (third-party players that the content script cannot observe).
+      if (lastCapturedM3u8) {
+        buildFallback();
+      } else if (!fallbackProbe) {
+        fallbackProbe = true;
+        sendMsg({ type: 'get_tab_stream' }, (resp) => {
+          fallbackProbe = false;
+          const url = resp && resp.body && resp.body.url;
+          if (!fallback && window.top === window && !hasSubstantialPlayer() && !document.hidden && url) {
+            console.log('[HLS Bridge CS] Showing fallback button for background-detected stream:', url);
+            buildFallback();
+          }
+        });
+      }
     }
     if (tracked.size > 0 || Date.now() - discoveryStart < DISCOVERY_MAX_MS) {
       setTimeout(discoveryTick, DISCOVERY_INTERVAL_MS);
@@ -324,9 +359,11 @@
     capturedM3u8.add(url);
     if (/^https?:\/\//i.test(url) && /\.m3u8(?:[?#]|$)/i.test(url)) {
       lastCapturedM3u8 = url;
-      // Playlist captured but no reachable <video> in this frame yet → show the
-      // fallback button now rather than waiting for the discovery tick.
-      if (tracked.size === 0 && !fallback && !document.hidden) buildFallback();
+      // Playlist captured but no substantial <video> in the top frame yet → show
+      // the fallback button now rather than waiting for the discovery tick.
+      if (window.top === window && !fallback && !document.hidden && !hasSubstantialPlayer()) {
+        buildFallback();
+      }
     }
   }
 

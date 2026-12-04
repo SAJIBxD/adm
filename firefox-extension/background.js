@@ -221,21 +221,27 @@ function storeRequestHeaders(requestId, headers) {
 
 /** Show a native browser notification when an HLS stream is detected. */
 function showDetectionNotification(url, status) {
+  if (typeof chrome.notifications?.create !== 'function') return; // unavailable on some platforms
   const filename = url.split('/').pop() || url;
   const options = {
     type: 'basic',
     title: 'HLS Stream Detected',
     message: `${filename}\nStatus: ${status}`,
-    silent: false,
-    requireInteraction: false,
   };
-  chrome.notifications.create(`notif_${Date.now()}`, options, (notificationId) => {
-    if (chrome.runtime.lastError) {
-      console.warn('[HLS Bridge] Notification creation failed:', chrome.runtime.lastError.message);
-    } else {
-      console.log('[HLS Bridge] Notification shown:', notificationId);
+  try {
+    const created = chrome.notifications.create(`notif_${Date.now()}`, options, (notificationId) => {
+      if (chrome.runtime.lastError) {
+        console.warn('[HLS Bridge] Notification creation failed:', chrome.runtime.lastError.message);
+      } else {
+        console.log('[HLS Bridge] Notification shown:', notificationId);
+      }
+    });
+    if (created && typeof created.catch === 'function') {
+      created.catch(err => console.warn('[HLS Bridge] Notification creation failed:', err.message));
     }
-  });
+  } catch (err) {
+    console.warn('[HLS Bridge] Notification skipped:', err.message);
+  }
 }
 
 /**
@@ -282,7 +288,7 @@ async function reportHlsUrl(url, payloadExtras) {
 
   console.log('[HLS Bridge] Analyze result:', JSON.stringify(result.body));
   showDetectionNotification(url, result.body?.status || 'analyzing');
-  displayedStreams.push({ url, ts: Date.now() });
+  displayedStreams.push({ url, ts: Date.now(), tabId: payloadExtras.tabId });
   while (displayedStreams.length > 0 && Date.now() - displayedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
     displayedStreams.shift();
   }
@@ -316,6 +322,7 @@ async function notifyAndroid(detail) {
     referer: requestHeaders.Referer || requestHeaders.referer || '',
     headers: requestHeaders,
     detectedBy: streamInfo.reason,
+    tabId: detail.tabId,
   });
 }
 
@@ -628,6 +635,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
       // URLs intercepted in page context (fetch/XHR) — includes blob-player HLS
       // segments that webRequest may only see as opaque media requests.
       const senderUrl = (sender.tab && (sender.tab.url || sender.tab.pendingUrl)) || '';
+      const senderTabId = sender.tab && sender.tab.id;
       const urls = Array.isArray(request.urls) ? request.urls : [];
       urls.forEach(u => {
         if (typeof u !== 'string' || !u) return;
@@ -639,6 +647,7 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
           referer: senderUrl,
           headers: {},
           detectedBy: 'content-script capture',
+          tabId: senderTabId,
         }).catch(err => console.warn('[HLS Bridge] content-script report failed:', err.message));
       });
       return false;
@@ -730,6 +739,33 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
         displayedStreams.shift();
       }
       wrapSend({ ok: true, body: { streams: displayedStreams.map(s => ({ url: s.url, ts: s.ts })) } });
+      return true;
+    }
+
+    // ── Fallback button support (content.js): best HLS URL for the sender's tab ──
+    // Used when the player's playlist request was only visible to webRequest
+    // (cross-origin/third-party player the content script cannot observe).
+    if (request.type === 'get_tab_stream') {
+      const tabId = sender.tab && sender.tab.id;
+      const now = Date.now();
+      while (displayedStreams.length > 0 && now - displayedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
+        displayedStreams.shift();
+      }
+      // Only streams from this tab qualify. An entry whose tab could not be
+      // attributed (webRequest tabId -1 / cross-origin subframe) is allowed as a
+      // fallback, but never another tab's stream — queueing the wrong video would
+      // be worse than showing no button.
+      let best = null;
+      for (let i = displayedStreams.length - 1; i >= 0; i--) {
+        const s = displayedStreams[i];
+        if (tabId != null && s.tabId === tabId) { best = s.url; break; }
+      }
+      if (!best) {
+        const last = displayedStreams[displayedStreams.length - 1];
+        if (last && (last.tabId == null || last.tabId < 0)) best = last.url;
+      }
+      console.log('[HLS Bridge] get_tab_stream for tab', tabId, '→', best || 'none');
+      wrapSend({ ok: true, body: { url: best } });
       return true;
     }
 
