@@ -8,7 +8,10 @@ import android.os.Bundle
 import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,29 +19,39 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.browserbridge.database.BridgeDatabase
-import com.example.browserbridge.database.DetectedStreamDao
 import com.example.browserbridge.database.DetectedStreamEntity
 import com.example.browserbridge.database.DownloadJobEntity
 import com.example.browserbridge.hls.HlsAudioTrack
@@ -51,7 +64,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -91,18 +103,397 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+// ── Download list (main UI) ──────────────────────────────────────────────────────
+
+/** Job filter rendered as a TabRow on the downloads screen (Flud+-style). */
+private enum class JobFilter(val label: String) {
+    ALL("All"),
+    QUEUED("Queued"),
+    RUNNING("Running"),
+    FINISHED("Finished")
+}
+
+private fun DownloadJobEntity.matchesFilter(filter: JobFilter): Boolean = when (filter) {
+    JobFilter.ALL -> true
+    JobFilter.QUEUED -> status == DownloadManager.STATUS_QUEUED
+    JobFilter.RUNNING -> status == DownloadManager.STATUS_RUNNING
+    JobFilter.FINISHED -> status in
+        setOf(
+            DownloadManager.STATUS_COMPLETED,
+            DownloadManager.STATUS_CANCELLED,
+            DownloadManager.STATUS_FAILED
+        )
+}
+
+/**
+ * Main screen: a minimal Flud+-style download list (left: circular state button,
+ * right: title + progress bar + status line). The All/Queued/Running/Finished
+ * job filters are a TabRow, and the integration/diagnostics Log view is reached
+ * from a "Log" action on the top bar.
+ */
+@Composable
+@OptIn(ExperimentalMaterial3Api::class)
+fun BridgeApp() {
+    val context = LocalContext.current
+    var isRunning by remember { mutableStateOf(false) }
+    var authToken by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf("Initializing...") }
+    var showLog by remember { mutableStateOf(false) }
+    var filter by remember { mutableStateOf(JobFilter.ALL) }
+
+    // Room-backed job state; recomposes the download list as jobs progress.
+    val downloadManager = remember { DownloadManager.getInstance(context) }
+    val downloadJobs by downloadManager.jobs.collectAsState(initial = emptyList())
+
+    // Android 13+ requires a runtime grant for POST_NOTIFICATIONS. Without it the
+    // pairing approval notification never appears and pairing cannot complete.
+    // Ask on first launch; pairing still works if the user denies (they can approve
+    // from the in-app prompt once notification permission is granted later).
+    DisposableEffect(context) {
+        val activity = context as? ComponentActivity
+        if (activity != null &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            activity.requestPermissions(
+                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_POST_NOTIFICATIONS
+            )
+        }
+        onDispose { }
+    }
+
+    // Auto-start the foreground service when the app launches
+    DisposableEffect(Unit) {
+        val app = context.applicationContext as BrowserBridgeApp
+        DetectedStreamStore.initDatabase(app.database)
+
+        // Start the server immediately on app launch
+        try {
+            val intent = Intent(context, ServerService::class.java)
+            intent.action = ServerService.ACTION_START_SERVER
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+            message = "Server starting..."
+        } catch (e: Exception) {
+            message = "Error: ${e.message}"
+            e.printStackTrace()
+        }
+
+        // Bind to service to monitor status
+        val intent = Intent(context, ServerService::class.java)
+        val connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                val binder = service as? ServerService.LocalBinder ?: return
+                val serviceInstance = binder.getService()
+                if (serviceInstance.isServerRunning()) {
+                    isRunning = true
+                    authToken = serviceInstance.getServer()?.authToken ?: ""
+                    message = "Server running on 127.0.0.1:8765"
+                }
+            }
+            override fun onServiceDisconnected(name: ComponentName?) {}
+        }
+        context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+
+        onDispose {
+            try {
+                context.unbindService(connection)
+            } catch (_: Exception) {}
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(if (showLog) "Browser Bridge · Log" else "Browser Bridge") },
+                actions = {
+                    Text(
+                        text = if (showLog) "Downloads" else "Log",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clickable { showLog = !showLog }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            )
+        }
+    ) { padding ->
+        if (showLog) {
+            BridgeLogTab(
+                modifier = Modifier.padding(padding),
+                isRunning = isRunning,
+                message = message,
+                downloadJobs = downloadJobs
+            )
+        } else {
+            val visibleJobs = downloadJobs.filter { it.matchesFilter(filter) }
+            Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+                TabRow(
+                    modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 4.dp),
+                    selectedTabIndex = JobFilter.entries.indexOf(filter)
+                ) {
+                    for (f in JobFilter.entries) {
+                        Tab(
+                            text = { Text(f.label) },
+                            selected = filter == f,
+                            onClick = { filter = f }
+                        )
+                    }
+                }
+                if (visibleJobs.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize().padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (downloadJobs.isEmpty()) {
+                                "No downloads yet.\nPlay a video on a paired browser tab — the detected streams appear under Log, and queued downloads land here."
+                            } else {
+                                "No downloads in this view."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        items(visibleJobs, key = { it.id }) { job ->
+                            DownloadRow(job) { downloadManager.cancel(it) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** One Flud+-style row: circular state button, title, progress, metadata line. */
+@Composable
+private fun DownloadRow(job: DownloadJobEntity, onCancel: (String) -> Unit) {
+    val row = remember(job) { downloadRowUi(job) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Tap the circle to cancel active jobs; terminal states are inert.
+        Box(
+            modifier = Modifier.size(48.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            StateCircle(
+                state = row.state,
+                enabled = row.cancelable,
+                onClick = { onCancel(job.id) }
+            )
+        }
+        Spacer(modifier = Modifier.size(12.dp))
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Text(
+                text = row.title,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (row.showProgressBar) {
+                val fraction = row.progress
+                if (fraction != null) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    // Indeterminate (queued, total unknown yet)
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            } else {
+                Spacer(modifier = Modifier.height(4.dp))
+            }
+            Text(
+                text = row.metaLine,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            row.detail?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+/**
+ * The circular state button: queued (filled, play), running (filled, pause
+ * bars), completed (check), failed (filled, cross), cancelled (cross).
+ * Drawn with a Canvas — the project has no material-icons dependency.
+ */
+@Composable
+private fun StateCircle(
+    state: DownloadRowState,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val modifier = when {
+        enabled -> Modifier.clickable(onClick = onClick)
+        else -> Modifier
+    }
+    Canvas(modifier = modifier.size(40.dp)) {
+        val d = size.minDimension
+        val c = d / 2f
+        when (state) {
+            DownloadRowState.QUEUED -> {
+                drawCircle(color = colors.surfaceVariant, radius = c)
+                drawPath(
+                    Path().apply {
+                        moveTo(c - 0.18f * d, c - 0.30f * d)
+                        lineTo(c - 0.18f * d, c + 0.30f * d)
+                        lineTo(c + 0.34f * d, c)
+                        close()
+                    },
+                    colors.primary
+                )
+            }
+            DownloadRowState.RUNNING -> {
+                drawCircle(color = colors.primary, radius = c)
+                val barW = 0.12f * d
+                val barH = 0.44f * d
+                val gap = 0.10f * d
+                drawRect(Color.White, Offset(c - gap / 2 - barW, c - barH / 2), Size(barW, barH))
+                drawRect(Color.White, Offset(c + gap / 2, c - barH / 2), Size(barW, barH))
+            }
+            DownloadRowState.COMPLETED -> {
+                drawCircle(color = Color(0xFF2E7D32), radius = c)
+                drawLine(
+                    Color.White,
+                    Offset(c - 0.26f * d, c),
+                    Offset(c - 0.06f * d, c + 0.22f * d),
+                    strokeWidth = 0.09f * d
+                )
+                drawLine(
+                    Color.White,
+                    Offset(c - 0.06f * d, c + 0.22f * d),
+                    Offset(c + 0.28f * d, c - 0.20f * d),
+                    strokeWidth = 0.09f * d
+                )
+            }
+            DownloadRowState.FAILED -> {
+                drawCircle(color = colors.error, radius = c)
+                drawCross(d, c, Color.White)
+            }
+            DownloadRowState.CANCELLED -> {
+                drawCircle(color = colors.surfaceVariant, radius = c)
+                drawCross(d, c, colors.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+/** An "×" centered on the circle (used by the failed / cancelled states). */
+private fun DrawScope.drawCross(size: Float, c: Float, color: Color) {
+    val half = 0.20f * size
+    drawLine(
+        color,
+        Offset(c - half, c - half),
+        Offset(c + half, c + half),
+        strokeWidth = 0.09f * size
+    )
+    drawLine(
+        color,
+        Offset(c + half, c - half),
+        Offset(c - half, c + half),
+        strokeWidth = 0.09f * size
+    )
+}
+
+// ── Log tab (integration, server and diagnostics) ──────────────────────────────
+
+/**
+ * The Log tab: a read-only text view of integration/server status and the
+ * detected-stream diagnostics. No controls — this screen is temporary and is
+ * expected to be removed once the download list matures.
+ */
+@Composable
+private fun BridgeLogTab(
+    modifier: Modifier = Modifier,
+    isRunning: Boolean,
+    message: String,
+    downloadJobs: List<DownloadJobEntity>
+) {
+    Column(
+        modifier = modifier.fillMaxSize().padding(horizontal = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(text = message, style = MaterialTheme.typography.bodyMedium)
+                if (isRunning) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Integration active - HTTP server running on 127.0.0.1:8765",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Browser Bridge is auto-paired with the Firefox extension.\n" +
+                            "Auth is managed automatically via bootstrap mechanism.",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
+        }
+
+        DetectedStreamsSection(
+            downloadJobs = downloadJobs,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
 @Composable
 fun DetectedStreamsSection(
     downloadJobs: List<DownloadJobEntity>,
-    onDownload: (DetectedStream) -> Unit,
-    onCancelDownload: (String) -> Unit
+    modifier: Modifier = Modifier
 ) {
     val detectedStreams = remember { DetectedStreamStore }
     val streams by detectedStreams.streams.collectAsState()
 
-    if (streams.isEmpty() && downloadJobs.isEmpty()) return
+    if (streams.isEmpty() && downloadJobs.isEmpty()) {
+        Card(modifier = modifier.fillMaxWidth()) {
+            Text(
+                text = "No detected streams yet.\n" +
+                    "Streams appear here when a paired browser tab plays an HLS video.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(12.dp)
+            )
+        }
+        return
+    }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -111,15 +502,13 @@ fun DetectedStreamsSection(
                 text = "Detected HLS Streams (${streams.size})",
                 style = MaterialTheme.typography.titleSmall
             )
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 items(streams) { stream ->
                     val job = downloadJobs.firstOrNull { it.streamUrl == stream.url && it.isActive() }
-                    DetectedStreamCard(
-                        stream = stream,
-                        activeJob = job,
-                        onDownload = onDownload,
-                        onCancelDownload = onCancelDownload
-                    )
+                    DetectedStreamCard(stream = stream, activeJob = job)
                 }
                 // Orphaned jobs (stream no longer in the detected list) stay
                 // visible until they finish so their outcome is never dropped.
@@ -127,7 +516,7 @@ fun DetectedStreamsSection(
                     job.isActive() && streams.none { it.url == job.streamUrl }
                 }
                 items(orphanJobs) { job ->
-                    DownloadJobCard(job = job, onCancel = onCancelDownload)
+                    DownloadJobCard(job = job)
                 }
             }
         }
@@ -335,9 +724,7 @@ private fun <T : Any> serializeJson(items: List<T>, serializer: (T) -> JSONObjec
 @Composable
 fun DetectedStreamCard(
     stream: DetectedStream,
-    activeJob: DownloadJobEntity? = null,
-    onDownload: (DetectedStream) -> Unit = {},
-    onCancelDownload: (String) -> Unit = {}
+    activeJob: DownloadJobEntity? = null
 ) {
     val timeStr = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(stream.detectedAt))
     val baseName = stream.url.substringAfterLast('/').takeIf { it.isNotEmpty() } ?: stream.url
@@ -401,14 +788,13 @@ fun DetectedStreamCard(
                 )
             }
             if (activeJob != null) {
-                DownloadProgressRow(job = activeJob, onCancel = { onCancelDownload(activeJob.id) })
+                DownloadProgressRow(job = activeJob)
             } else if (stream.status == "analyzed" && stream.variants.isNotEmpty()) {
-                Button(
-                    onClick = { onDownload(stream) },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Download")
-                }
+                Text(
+                    text = "Ready to download",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -416,10 +802,10 @@ fun DetectedStreamCard(
 
 /**
  * Inline progress row on a stream card while its download is queued/running.
- * Shows the pipeline phase and segment counts; tapping Cancel cancels the job.
+ * Shows the pipeline phase and segment counts as plain text (no controls).
  */
 @Composable
-private fun DownloadProgressRow(job: DownloadJobEntity, onCancel: () -> Unit) {
+private fun DownloadProgressRow(job: DownloadJobEntity) {
     val phaseLabel = when (job.phase) {
         "ANALYZING" -> "Preparing"
         "DOWNLOADING" -> "Downloading"
@@ -427,22 +813,13 @@ private fun DownloadProgressRow(job: DownloadJobEntity, onCancel: () -> Unit) {
         else -> "Queued"
     }
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = if (job.totalSegments > 0) "$phaseLabel ${job.completedSegments}/${job.totalSegments}"
-                else if (job.status == DownloadManager.STATUS_QUEUED) "Queued — waiting for a slot"
-                else phaseLabel,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary
-            )
-            Button(onClick = onCancel) {
-                Text("Cancel", style = MaterialTheme.typography.labelSmall)
-            }
-        }
+        Text(
+            text = if (job.totalSegments > 0) "$phaseLabel ${job.completedSegments}/${job.totalSegments}"
+            else if (job.status == DownloadManager.STATUS_QUEUED) "Queued — waiting for a slot"
+            else phaseLabel,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary
+        )
         if (job.totalSegments > 0 && job.status == DownloadManager.STATUS_RUNNING) {
             androidx.compose.material3.LinearProgressIndicator(
                 progress = { job.completedSegments.toFloat() / job.totalSegments },
@@ -454,7 +831,7 @@ private fun DownloadProgressRow(job: DownloadJobEntity, onCancel: () -> Unit) {
 
 /** Standalone card for a job whose stream is no longer in the detected list. */
 @Composable
-private fun DownloadJobCard(job: DownloadJobEntity, onCancel: (String) -> Unit) {
+private fun DownloadJobCard(job: DownloadJobEntity) {
     val baseName = job.streamUrl.substringAfterLast('/').takeIf { it.isNotEmpty() } ?: job.streamUrl
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -470,182 +847,7 @@ private fun DownloadJobCard(job: DownloadJobEntity, onCancel: (String) -> Unit) 
                 maxLines = 1,
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
             )
-            DownloadProgressRow(job = job, onCancel = { onCancel(job.id) })
-        }
-    }
-}
-
-@Composable
-fun BridgeApp() {
-    val context = LocalContext.current
-    var isRunning by remember { mutableStateOf(false) }
-    var authToken by remember { mutableStateOf("") }
-    var message by remember { mutableStateOf("Initializing...") }
-
-    // Room-backed job state; recomposes the stream cards as downloads progress.
-    val downloadManager = remember { DownloadManager.getInstance(context) }
-    val downloadJobs by downloadManager.jobs.collectAsState(initial = emptyList())
-    val coroutineScope = rememberCoroutineScope()
-
-    // Android 13+ requires a runtime grant for POST_NOTIFICATIONS. Without it the
-    // pairing approval notification never appears and pairing cannot complete.
-    // Ask on first launch; pairing still works if the user denies (they can approve
-    // from the in-app prompt once notification permission is granted later).
-    DisposableEffect(context) {
-        val activity = context as? ComponentActivity
-        if (activity != null &&
-            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
-            activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED
-        ) {
-            activity.requestPermissions(
-                arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
-                REQUEST_POST_NOTIFICATIONS
-            )
-        }
-        onDispose { }
-    }
-
-    // Auto-start the foreground service when the app launches
-    DisposableEffect(Unit) {
-        val app = context.applicationContext as BrowserBridgeApp
-        DetectedStreamStore.initDatabase(app.database)
-
-        // Start the server immediately on app launch
-        try {
-            val intent = Intent(context, ServerService::class.java)
-            intent.action = ServerService.ACTION_START_SERVER
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-            message = "Server starting..."
-        } catch (e: Exception) {
-            message = "Error: ${e.message}"
-            e.printStackTrace()
-        }
-
-        // Bind to service to monitor status
-        val intent = Intent(context, ServerService::class.java)
-        val connection = object : ServiceConnection {
-            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                val binder = service as? ServerService.LocalBinder ?: return
-                val serviceInstance = binder.getService()
-                if (serviceInstance.isServerRunning()) {
-                    isRunning = true
-                    authToken = serviceInstance.getServer()?.authToken ?: ""
-                    message = "Server running on 127.0.0.1:8765"
-                }
-            }
-            override fun onServiceDisconnected(name: ComponentName?) {}
-        }
-        context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
-
-        onDispose {
-            try {
-                context.unbindService(connection)
-            } catch (_: Exception) {}
-        }
-    }
-
-    // Single root Column with vertical scroll to contain all content
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        horizontalAlignment = Alignment.Start
-    ) {
-        Button(
-            onClick = {
-                if (isRunning) {
-                    try {
-                        // Stop via service: stops the server and the service
-                        val intent = Intent(context, ServerService::class.java)
-                        intent.action = ServerService.ACTION_STOP_SERVER
-                        context.startService(intent)
-                        isRunning = false
-                        message = "Server stopped"
-                    } catch (e: Exception) {
-                        message = "Error stopping: ${e.message}"
-                    }
-                } else {
-                    try {
-                        // Start the foreground service (promotes to foreground, starts HTTP server inside)
-                        val intent = Intent(context, ServerService::class.java)
-                        intent.action = ServerService.ACTION_START_SERVER
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                            context.startForegroundService(intent)
-                        } else {
-                            context.startService(intent)
-                        }
-                        isRunning = true
-                        message = "Server starting on 127.0.0.1:8765"
-                        // Poll briefly for the auth token
-                        // The service connection callback will update isRunning/authToken once bound
-                    } catch (e: Exception) {
-                        message = "Error starting: ${e.message}"
-                        e.printStackTrace()
-                    }
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(if (isRunning) "Stop Integration" else "Start Integration")
-        }
-
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(text = message, style = MaterialTheme.typography.bodyMedium)
-                if (isRunning) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Integration active - HTTP server running on 127.0.0.1:8765",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Browser Bridge is auto-paired with the Firefox extension.\n" +
-                            "Auth is managed automatically via bootstrap mechanism.",
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    DetectedStreamsSection(
-                        downloadJobs = downloadJobs,
-                        onDownload = { stream ->
-                            coroutineScope.launch {
-                                try {
-                                    downloadManager.enqueue(stream.url, stream.pageUrl, emptyMap())
-                                } catch (e: Exception) {
-                                    DetectedStreamStore.updateStatus(
-                                        stream.url, "error", "Download failed: ${e.message}"
-                                    )
-                                }
-                            }
-                        },
-                        onCancelDownload = { jobId -> downloadManager.cancel(jobId) }
-                    )
-                }
-            }
-        }
-
-        Button(
-            onClick = {
-                if (isRunning) {
-                    message += "\n→ Test /health via adb"
-                } else {
-                    message += "\nStart integration first"
-                }
-            },
-            enabled = isRunning,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Check /health Endpoint")
+            DownloadProgressRow(job = job)
         }
     }
 }
