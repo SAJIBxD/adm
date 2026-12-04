@@ -5,12 +5,13 @@ const statusIndicator = document.getElementById('statusIndicator');
 const statusText      = document.getElementById('statusText');
 const responseArea    = document.getElementById('responseArea');
 const integrationStatus = document.getElementById('integrationStatus');
-const streamCountBadge  = document.getElementById('streamCountBadge');
-const streamList        = document.getElementById('streamList');
-const streamsSection    = document.getElementById('streamsSection');
-const refreshBtn        = document.getElementById('refreshBtn');
+const detectionToggle = document.getElementById('detectionToggle');
+const floatingToggle  = document.getElementById('floatingToggle');
+const openStreamsBtn  = document.getElementById('openStreamsBtn');
 
 const TIMEOUT_MS = 5000;
+const SETTINGS_DETECTION = 'bb_detection_enabled';
+const SETTINGS_FLOATING = 'bb_floating_button_enabled';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────────
 
@@ -21,7 +22,7 @@ function sendToBackground(request, timeoutMs = TIMEOUT_MS) {
       resolve({ ok: false, body: { message: 'Request timed out' } });
     }, timeoutMs);
     try {
-      const reply = chrome.runtime.sendMessage(request, (response) => {
+      chrome.runtime.sendMessage(request, (response) => {
         clearTimeout(timer);
         if (chrome.runtime.lastError) {
           resolve({ ok: false, body: { message: chrome.runtime.lastError.message } });
@@ -73,102 +74,38 @@ function showResponse(content, mode = '') {
   responseArea.className = 'response-area' + (mode ? ' ' + mode : '');
 }
 
-// ── Stream list rendering ─────────────────────────────────────────────────────────
+// ── Settings toggles ─────────────────────────────────────────────────────────────
 
-function fmtTime(ts) {
-  const diff = Date.now() - ts;
-  if (diff < 5000) return 'just now';
-  if (diff < 60_000) return `${Math.floor(diff / 1000)}s ago`;
-  if (diff < 3600_000) return `${Math.floor(diff / 60_000)}m ago`;
-  return new Date(ts).toLocaleTimeString();
+function setSwitchState(btn, enabled) {
+  if (!btn) return;
+  btn.setAttribute('aria-checked', enabled ? 'true' : 'false');
 }
 
-function getSegmentFromUrl(url) {
-  // e.g. "…/ivxf5et89v8m_h/index-v1-a1.m3u8?t=…" → ivxf5et89v8m_h
-  const m = url.match(/\/([a-z0-9_]+)(?:\/|$)/i);
-  return m ? m[1] : '?';
+/** Load settings from storage into the toggles (detection defaults ON). */
+function loadSettings() {
+  try {
+    chrome.storage.local.get([SETTINGS_DETECTION, SETTINGS_FLOATING], (result) => {
+      setSwitchState(detectionToggle, result[SETTINGS_DETECTION] !== false);
+      setSwitchState(floatingToggle, result[SETTINGS_FLOATING] !== false);
+    });
+  } catch (_) { /* storage unavailable — keep defaults */ }
 }
 
-function renderStreams(streams) {
-  streamList.innerHTML = '';
-  if (!streams || streams.length === 0) {
-    streamsSection.style.display = 'none';
-    return;
-  }
-  streamsSection.style.display = 'block';
-
-  const countEl = streamCountBadge;
-  countEl.textContent = streams.length;
-  countEl.style.display = 'inline-block';
-
-  for (const s of streams) {
-    const item = document.createElement('div');
-    item.className = 'stream-item';
-
-    const info = document.createElement('div');
-    info.className = 'stream-info';
-
-    const urlEl = document.createElement('div');
-    urlEl.className = 'stream-url';
-    urlEl.textContent = s.url;
-
-    const meta = document.createElement('div');
-    meta.className = 'stream-meta';
-    // Build with textContent/appendChild — innerHTML with interpolated values
-    // triggers UNSAFE_VAR_ASSIGNMENT and risks XSS if a URL contains markup.
-    const tag = document.createElement('span');
-    tag.className = 'tag-hls';
-    tag.textContent = '🍒 HLS';
-    const time = document.createElement('span');
-    time.textContent = fmtTime(s.ts);
-    meta.appendChild(tag);
-    meta.appendChild(time);
-
-    info.appendChild(urlEl);
-    info.appendChild(meta);
-
-    const btn = document.createElement('button');
-    btn.className = 'stream-download-btn';
-    btn.textContent = '⬇ Download';
-    btn.addEventListener('click', () => {
-      btn.disabled = true;
-      btn.textContent = '📥 Opening…';
-      sendToBackground({ type: 'download_hls', url: s.url }).then(r => {
-        if (r.ok) {
-          btn.textContent = '✓ Done';
-          btn.style.background = '#2f855a';
-          setTimeout(() => { btn.disabled = false; btn.textContent = '⬇ Download'; btn.style.background = ''; }, 2000);
-        } else {
-          btn.textContent = '✗ Fail';
-          btn.style.background = '#e53e3e';
-          showResponse(`Download failed: ${r.error || JSON.stringify(r)}`, 'error');
-          setTimeout(() => { btn.disabled = false; btn.textContent = '⬇ Download'; btn.style.background = ''; }, 2000);
+function wireToggle(btn, key) {
+  if (!btn) return;
+  btn.addEventListener('click', () => {
+    const next = btn.getAttribute('aria-checked') !== 'true';
+    setSwitchState(btn, next);
+    try {
+      chrome.storage.local.set({ [key]: next }, () => {
+        if (chrome.runtime.lastError) {
+          showResponse('Could not save setting: ' + chrome.runtime.lastError.message, 'error');
         }
       });
-    });
-
-    item.appendChild(info);
-    item.appendChild(btn);
-    streamList.appendChild(item);
-  }
-}
-
-/** Fetch and render detected streams from background script. */
-async function refreshStreams() {
-  const result = await sendToBackground({ type: 'get_recent_streams' });
-  if (result?.ok && result.body?.streams) {
-    renderStreams(result.body.streams);
-  } else {
-    // Fallback: no streams found — show test stream so button works
-    renderStreams([]);
-  }
-}
-
-// Periodic poll (every 3s) — streams are ephemeral (60s TTL on bg side)
-let streamPollInterval = null;
-function startStreamPolling() {
-  if (streamPollInterval) clearInterval(streamPollInterval);
-  streamPollInterval = setInterval(refreshStreams, 3000);
+    } catch (err) {
+      showResponse('Could not save setting: ' + err.message, 'error');
+    }
+  });
 }
 
 // ── Actions ───────────────────────────────────────────────────────────────────────
@@ -189,8 +126,6 @@ async function checkHealth() {
     if (result?.ok) {
       setConnected(serverUrl);
       showIntegrationStatus(result.body);
-      await refreshStreams();
-      startStreamPolling();
     } else {
       setDisconnected('Health check failed');
     }
@@ -206,20 +141,51 @@ function showIntegrationStatus(serverInfo) {
   integrationStatus.textContent = 'Auto-pairing';
 }
 
+/** Open the dedicated streams page for the active tab. */
+async function openStreamsPage() {
+  if (openStreamsBtn) {
+    openStreamsBtn.disabled = true;
+    openStreamsBtn.textContent = 'Opening…';
+  }
+  let tabId = null;
+  let pageUrl = '';
+  try {
+    const tabs = await new Promise((resolve) => {
+      chrome.tabs.query({ active: true, currentWindow: true }, (list) => resolve(list || []));
+    });
+    const tab = tabs[0];
+    if (tab) {
+      tabId = tab.id;
+      pageUrl = tab.url || '';
+    }
+  } catch (_) { /* tabs unavailable — page will fall back to pageUrl matching */ }
+
+  const result = await sendToBackground({ type: 'open_streams_page', tabId, pageUrl });
+  if (openStreamsBtn) {
+    openStreamsBtn.disabled = false;
+    openStreamsBtn.textContent = 'Open detected streams';
+  }
+  if (!result?.ok) {
+    showResponse('Could not open streams page: ' + (result?.error || 'unknown error'), 'error');
+  }
+}
+
 // ── Init ──────────────────────────────────────────────────────────────────────────
 
 let currentServerUrl = null;
 
 document.addEventListener('DOMContentLoaded', async () => {
+  loadSettings();
   // Auto-connect on load
   currentServerUrl = await findServerUrl();
   if (currentServerUrl) {
     await checkHealth();
-    startStreamPolling();
   } else {
     setDisconnected('Android app not found. Start the app and try again.');
   }
 });
 
-// Wire buttons
-if (refreshBtn) refreshBtn.addEventListener('click', refreshStreams);
+// Wire controls
+wireToggle(detectionToggle, SETTINGS_DETECTION);
+wireToggle(floatingToggle, SETTINGS_FLOATING);
+if (openStreamsBtn) openStreamsBtn.addEventListener('click', openStreamsPage);

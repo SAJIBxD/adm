@@ -6,52 +6,42 @@
   <title>Browser Bridge</title>
   <link rel="stylesheet" href="popup.css">
   <style>
-    /* ── Stream list overrides ─────────────────────────────────── */
-    .streams-section { margin-top: 4px; }
-    .streams-label {
+    /* ── Settings ─────────────────────────────────────────────── */
+    .settings-section { display: flex; flex-direction: column; gap: 8px; }
+    .settings-label {
       font-size: 11px; font-weight: 600; color: var(--color-muted);
-      text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px;
-      display: flex; align-items: center; gap: 6px;
+      text-transform: uppercase; letter-spacing: .04em;
     }
-    .stream-count-badge {
-      background: var(--color-primary); color: #fff; font-size: 10px;
-      padding: 1px 6px; border-radius: 10px; font-weight: 700;
+    .setting-row {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; background: var(--color-surface);
+      border: 1px solid var(--color-border); border-radius: var(--radius);
+      padding: 9px 11px;
     }
-    .stream-list { display: flex; flex-direction: column; gap: 6px; }
-    .stream-item {
-      background: var(--color-surface); border: 1px solid var(--color-border);
-      border-radius: var(--radius); padding: 8px 10px;
-      display: flex; align-items: flex-start; gap: 8px;
+    .setting-text { flex: 1; min-width: 0; }
+    .setting-title { font-size: 12px; font-weight: 600; }
+    .setting-desc { font-size: 10px; color: var(--color-muted); margin-top: 2px; }
+    .switch {
+      position: relative; flex-shrink: 0; width: 38px; height: 22px;
+      border: none; border-radius: 11px; background: #cbd5e0;
+      cursor: pointer; transition: background .15s; padding: 0;
     }
-    .stream-info { flex: 1; min-width: 0; }
-    .stream-url {
-      font-size: 11px; font-family: "SF Mono", Menlo, monospace;
-      color: var(--color-primary); word-break: break-all; line-height: 1.4;
+    .switch[aria-checked="true"] { background: var(--color-success); }
+    .switch::after {
+      content: ""; position: absolute; top: 3px; left: 3px;
+      width: 16px; height: 16px; border-radius: 50%; background: #fff;
+      transition: transform .15s; box-shadow: 0 1px 2px rgba(0,0,0,.25);
     }
-    .stream-meta {
-      font-size: 10px; color: var(--color-muted); margin-top: 3px;
-      display: flex; gap: 8px;
+    .switch[aria-checked="true"]::after { transform: translateX(16px); }
+    .switch:disabled { opacity: .5; cursor: not-allowed; }
+
+    .open-page-btn {
+      width: 100%; padding: 9px 12px; border-radius: var(--radius);
+      border: 1px solid var(--color-primary); background: var(--color-primary);
+      color: #fff; font-size: 12px; font-weight: 600; cursor: pointer;
     }
-    .stream-meta span.tag-hls { color: #e53e3e; font-weight: 600; }
-    .stream-download-btn {
-      flex-shrink: 0; padding: 5px 10px; border-radius: 6px;
-      border: none; cursor: pointer; font-size: 12px; font-weight: 600;
-      background: var(--color-success); color: #fff; transition: opacity .15s;
-    }
-    .stream-download-btn:hover { opacity: .85; }
-    .stream-download-btn:disabled { opacity: .4; cursor: not-allowed; }
-    .no-streams {
-      font-size: 12px; color: var(--color-muted); text-align: center;
-      padding: 12px 0; border-top: 1px dashed var(--color-border); margin-top: 4px;
-    }
-    .refresh-row {
-      display: flex; justify-content: flex-end; margin-top: 6px;
-    }
-    .refresh-btn {
-      background: none; border: 1px solid var(--color-border); border-radius: 6px;
-      padding: 3px 8px; font-size: 10px; color: var(--color-muted); cursor: pointer;
-    }
-    .refresh-btn:hover { border-color: var(--color-primary); color: var(--color-primary); }
+    .open-page-btn:hover { background: var(--color-primary-hover); }
+    .open-page-btn:disabled { opacity: .5; cursor: not-allowed; }
   </style>
 </head>
 <body>
@@ -65,17 +55,30 @@
       <span id="statusText" class="status-text">Connecting…</span>
     </div>
 
-    <!-- Detected Streams -->
-    <div class="streams-section" id="streamsSection" style="display:none;">
-      <div class="streams-label">
-        <span>Detected HLS Streams</span>
-        <span id="streamCountBadge" class="stream-count-badge" style="display:none;">0</span>
+    <!-- Settings -->
+    <div class="settings-section">
+      <div class="settings-label">Settings</div>
+
+      <div class="setting-row">
+        <div class="setting-text">
+          <div class="setting-title">Stream detection</div>
+          <div class="setting-desc">Watch pages for HLS streams</div>
+        </div>
+        <button id="detectionToggle" class="switch" type="button"
+                role="switch" aria-checked="true" aria-label="Stream detection"></button>
       </div>
-      <div id="streamList" class="stream-list"></div>
-      <div class="refresh-row">
-        <button id="refreshBtn" class="refresh-btn">↻ Refresh</button>
+
+      <div class="setting-row">
+        <div class="setting-text">
+          <div class="setting-title">Floating button</div>
+          <div class="setting-desc">Show the download button on pages</div>
+        </div>
+        <button id="floatingToggle" class="switch" type="button"
+                role="switch" aria-checked="true" aria-label="Floating button"></button>
       </div>
     </div>
+
+    <button id="openStreamsBtn" class="open-page-btn" type="button">Open detected streams</button>
 
     <!-- Server URL (informational) -->
     <div class="info-box">

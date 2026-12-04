@@ -33,6 +33,42 @@ const STREAM_DISPLAY_TTL_MS = 60_000;
 /** Recently detected streams for popup display — kept for STREAM_DISPLAY_TTL_MS */
 const displayedStreams = [];
 
+// ── Settings (chrome.storage.local, toggled from the popup) ─────────────────────
+const SETTINGS_DETECTION = 'bb_detection_enabled';
+const SETTINGS_FLOATING = 'bb_floating_button_enabled';
+/** Stream detection is on unless the user explicitly turned it off. */
+let detectionEnabled = true;
+/** Floating button preference (read by content.js too; kept here for messages). */
+let floatingButtonEnabled = true;
+
+function loadSettings() {
+  return new Promise(resolve => {
+    try {
+      if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) {
+        resolve();
+        return;
+      }
+      chrome.storage.local.get([SETTINGS_DETECTION, SETTINGS_FLOATING], result => {
+        detectionEnabled = result[SETTINGS_DETECTION] !== false;
+        floatingButtonEnabled = result[SETTINGS_FLOATING] !== false;
+        resolve();
+      });
+    } catch (_) { resolve(); }
+  });
+}
+
+// Keep the in-memory flags in sync when the popup toggles a setting. Content
+// scripts read storage directly, so no tab broadcast is needed here.
+try {
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+      if (SETTINGS_DETECTION in changes) detectionEnabled = changes[SETTINGS_DETECTION].newValue !== false;
+      if (SETTINGS_FLOATING in changes) floatingButtonEnabled = changes[SETTINGS_FLOATING].newValue !== false;
+    });
+  }
+} catch (_) { /* storage unavailable — keep defaults */ }
+
 // ── Safe headers to forward (exclude Authorization, Cookie, credentials) ──────────
 const SAFE_REQUEST_HEADERS = new Set([
   'user-agent',
@@ -219,21 +255,6 @@ function storeRequestHeaders(requestId, headers) {
   }
 }
 
-/**
- * Rank an HLS playlist URL for download selection:
- *   3 = master playlist (contains all qualities/renditions)
- *   2 = media/variant playlist (a single video rendition)
- *   1 = audio-only rendition playlist
- * A master is preferred because Android can pick the best variant from it; an
- * audio-only playlist would download no video at all.
- */
-function rankHlsUrl(url) {
-  if (!url) return 0;
-  if (/\/(?:lang|audio|aud)\//i.test(url)) return 1;
-  if (/master\.m3u8|urlset/i.test(url)) return 3;
-  return 2;
-}
-
 /** Show a native browser notification when an HLS stream is detected. */
 function showDetectionNotification(url, status) {
   if (typeof chrome.notifications?.create !== 'function') return; // unavailable on some platforms
@@ -307,7 +328,34 @@ async function reportHlsUrl(url, payloadExtras) {
   while (displayedStreams.length > 0 && Date.now() - displayedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
     displayedStreams.shift();
   }
+  notifyTabStreamCount(payloadExtras.tabId);
   return true;
+}
+
+/** Live detected streams for a tab (pruned to TTL), newest last. */
+function streamsForTab(tabId) {
+  const now = Date.now();
+  while (displayedStreams.length > 0 && now - displayedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
+    displayedStreams.shift();
+  }
+  if (tabId == null) return [];
+  return displayedStreams.filter(s => s.tabId === tabId);
+}
+
+/**
+ * Push the current stream count to a tab's content script so the floating
+ * button can show its badge. Entries with tabId -1 (webRequest could not
+ * attribute a subframe) are not counted per-tab; the content script falls
+ * back to a page-level detection when its own capture sees a playlist.
+ */
+function notifyTabStreamCount(tabId) {
+  if (tabId == null || tabId < 0 || typeof chrome.tabs?.sendMessage !== 'function') return;
+  const count = streamsForTab(tabId).length;
+  try {
+    chrome.tabs.sendMessage(tabId, { type: 'stream_count', count }, () => {
+      if (chrome.runtime.lastError) { /* tab closed or no content script */ }
+    });
+  } catch (_) {}
 }
 
 /**
@@ -317,6 +365,7 @@ async function reportHlsUrl(url, payloadExtras) {
 async function notifyAndroid(detail) {
   // Ignore requests directly to the Bridge server to prevent loop
   if (detail.url && (detail.url.startsWith(BRIDGE_BASE_URL) || detail.url.startsWith(_activeBaseUrl))) return;
+  if (!detectionEnabled) return; // user turned stream detection off
 
   const streamInfo = detectHlsStream(detail);
   if (!streamInfo) return;
@@ -591,7 +640,9 @@ if (typeof window !== 'undefined' && window.addEventListener) {
 // ── Init ──────────────────────────────────────────────────────────────────────────
 
 // Initial connection setup
-initConnection().then(() => {
+loadSettings().then(() => {
+  return initConnection();
+}).then(() => {
   console.log('[HLS Bridge] Initial connection setup complete');
 }).catch(err => {
   console.error('[HLS Bridge] Initial connection setup failed:', err.message);
@@ -646,7 +697,14 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
       return false;
     }
 
+    if (request.type === 'get_tab_stream_count') {
+      const tabId = (sender.tab && sender.tab.id != null) ? sender.tab.id : request.tabId;
+      wrapSend({ ok: true, body: { count: streamsForTab(tabId).length } });
+      return true;
+    }
+
     if (request.type === 'hls_urls_captured') {
+      if (!detectionEnabled) return false; // user turned stream detection off
       // URLs intercepted in page context (fetch/XHR) — includes blob-player HLS
       // segments that webRequest may only see as opaque media requests.
       const senderUrl = (sender.tab && (sender.tab.url || sender.tab.pendingUrl)) || '';
@@ -666,38 +724,6 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
         }).catch(err => console.warn('[HLS Bridge] content-script report failed:', err.message));
       });
       return false;
-    }
-
-    if (request.type === 'get_stream_count') {
-      chrome.tabs.query({}, tabs => {
-        const results = [];
-        let done = false;
-
-        function sendToTab(tabId) {
-          chrome.tabs.sendMessage(tabId, { type: 'get_video_urls' }, resp => {
-            if (chrome.runtime.lastError) return;
-            if (resp && Array.isArray(resp.urls)) {
-              results.push(...resp.urls);
-            }
-            if (results.length > 0 || tabs.every(t => t.id === tabId)) {
-              done = true;
-              wrapSend({ ok: true, body: { detectedStreams: results } });
-            }
-          });
-        }
-
-        tabs.forEach(sendToTab);
-
-        // Fallback: ask the Android server after a short delay if no tabs responded
-        setTimeout(() => {
-          if (!done) {
-            getFromBridge('/status')
-              .then(r => wrapSend(r))
-              .catch(() => wrapSend({ ok: false, body: { detectedStreams: [] } }));
-          }
-        }, 800);
-      });
-      return true; // async
     }
 
     if (request.type === 'credential_provisioned') {
@@ -746,49 +772,85 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
       return true; // async
     }
 
-    // ── Get recently detected HLS streams for popup display ─────────────────────
-    if (request.type === 'get_recent_streams') {
-      const now = Date.now();
-      // Purge stale entries older than STREAM_DISPLAY_TTL_MS
-      while (displayedStreams.length > 0 && now - displayedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
-        displayedStreams.shift();
-      }
-      wrapSend({ ok: true, body: { streams: displayedStreams.map(s => ({ url: s.url, ts: s.ts })) } });
+    // ── Dedicated streams page: streams + quality variants for one tab ──────────
+    // The extension only records URLs; quality metadata (renditions, bandwidth,
+    // resolution) lives in Android's /status `detectedStreams[].variants`.
+    // Correlate by URL and fall back gracefully when Android is unreachable.
+    if (request.type === 'get_tab_streams') {
+      const tabId = request.tabId != null ? request.tabId : (sender.tab && sender.tab.id);
+      const pageUrl = request.pageUrl || '';
+      const local = streamsForTab(tabId).map(s => ({ url: s.url, ts: s.ts }));
+      const localUrls = new Set(local.map(s => s.url));
+      // Android persists detections in Room; the extension's local TTL is only
+      // 60 s. Also match Android streams by the page URL (fragment-insensitive)
+      // so they stay listed on the streams page past that window.
+      const samePage = (a, b) => a && b &&
+        a.replace(/#.*$/, '') === b.replace(/#.*$/, '');
+      getFromBridge('/status').then(r => {
+        const out = [];
+        const seen = new Set();
+        const detected = (r.ok && r.body && Array.isArray(r.body.detectedStreams)) ? r.body.detectedStreams : [];
+        for (const s of detected) {
+          if (!s || typeof s.url !== 'string') continue;
+          const streamPage = s.pageUrl || '';
+          if (!localUrls.has(s.url) && !samePage(streamPage, pageUrl)) continue;
+          if (seen.has(s.url)) continue;
+          seen.add(s.url);
+          out.push({
+            url: s.url,
+            pageUrl: streamPage,
+            status: s.status || 'analyzing',
+            error: s.error || null,
+            detectedAt: s.detectedAt || (local.find(l => l.url === s.url) || {}).ts || 0,
+            variants: Array.isArray(s.variants) ? s.variants.map(v => ({
+              url: v.url || '',
+              bandwidth: v.bandwidth || 0,
+              resolution: v.resolution || '',
+              averageBandwidth: v.averageBandwidth || 0,
+            })) : [],
+            audioTracks: Array.isArray(s.audioTracks) ? s.audioTracks.length : 0,
+            subtitleTracks: Array.isArray(s.subtitleTracks) ? s.subtitleTracks.length : 0,
+          });
+        }
+        // Local detections Android hasn't analyzed yet (or unreachable bridge):
+        // still list them so the user can download immediately.
+        for (const l of local) {
+          if (seen.has(l.url)) continue;
+          seen.add(l.url);
+          out.push({ url: l.url, pageUrl: '', status: r.ok ? 'analyzing' : 'unknown',
+                     error: null, detectedAt: l.ts, variants: [],
+                     audioTracks: 0, subtitleTracks: 0 });
+        }
+        wrapSend({ ok: true, body: { streams: out, tabId } });
+      }).catch(err => {
+        wrapSend({ ok: true, body: {
+          streams: local.map(l => ({ url: l.url, pageUrl: '', status: 'unknown', error: null,
+                                     detectedAt: l.ts, variants: [], audioTracks: 0, subtitleTracks: 0 })),
+          tabId, error: err.message,
+        } });
+      });
       return true;
     }
 
-    // ── Fallback button support (content.js): best HLS URL for the sender's tab ──
-    // Used when the player's playlist request was only visible to webRequest
-    // (cross-origin/third-party player the content script cannot observe).
-    if (request.type === 'get_tab_stream') {
-      const tabId = sender.tab && sender.tab.id;
-      const now = Date.now();
-      while (displayedStreams.length > 0 && now - displayedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
-        displayedStreams.shift();
+    // ── Open the dedicated streams page for a tab (floating button click) ───────
+    if (request.type === 'open_streams_page') {
+      const tabId = request.tabId != null ? request.tabId : (sender.tab && sender.tab.id);
+      const pageUrl = request.pageUrl || (sender.tab && sender.tab.url) || '';
+      const url = chrome.runtime.getURL(
+        `streams.html?tabId=${encodeURIComponent(tabId != null ? tabId : '')}` +
+        `&pageUrl=${encodeURIComponent(pageUrl)}`
+      );
+      if (typeof chrome.tabs?.create === 'function') {
+        chrome.tabs.create({ url }, () => {
+          if (chrome.runtime.lastError) {
+            wrapSend({ ok: false, error: chrome.runtime.lastError.message });
+          } else {
+            wrapSend({ ok: true });
+          }
+        });
+      } else {
+        wrapSend({ ok: false, error: 'tabs.create unavailable' });
       }
-      // Only streams from this tab qualify. An entry whose tab could not be
-      // attributed (webRequest tabId -1 / cross-origin subframe) is allowed as a
-      // fallback, but never another tab's stream — queueing the wrong video would
-      // be worse than showing no button. Among candidates, prefer a master
-      // playlist over a single variant, and never an audio-only rendition.
-      let best = null;
-      let bestScore = -1;
-      const consider = (s) => {
-        const score = rankHlsUrl(s.url);
-        if (score > bestScore || (score === bestScore && best === null)) {
-          bestScore = score;
-          best = s.url;
-        }
-      };
-      for (const s of displayedStreams) {
-        if (tabId != null && s.tabId === tabId) consider(s);
-      }
-      if (!best) {
-        const last = displayedStreams[displayedStreams.length - 1];
-        if (last && (last.tabId == null || last.tabId < 0)) consider(last);
-      }
-      console.log('[HLS Bridge] get_tab_stream for tab', tabId, '→', best || 'none', '(rank', bestScore + ')');
-      wrapSend({ ok: true, body: { url: best } });
       return true;
     }
 
