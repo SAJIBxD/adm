@@ -311,4 +311,19 @@ class PairingManagerTest {
         assertTrue(manager.adoptClientNonce("old-extension-nonce"))
         assertEquals("old-extension-nonce", manager.getPendingNonce())
     }
+
+    @Test
+    fun `rejectNonce clears an adopted pending nonce (in-app fallback path)`() {
+        // The in-app Approve/Reject card queries getPendingNonce() and acts on
+        // it exactly like the notification actions do.
+        assertTrue(manager.adoptClientNonce("in-app-nonce"))
+        assertEquals("in-app-nonce", manager.getPendingNonce())
+        assertTrue(manager.hasPendingApproval)
+
+        manager.rejectNonce()
+        org.junit.Assert.assertNull(manager.getPendingNonce())
+        assertFalse(manager.hasPendingApproval)
+        // A rejected nonce must not pair.
+        assertFalse(manager.validateAndConsume("in-app-nonce"))
+    }
 }

@@ -297,7 +297,8 @@ class ServerService : Service() {
         android.util.Log.i(TAG, "Pairing notification shown for nonce: $nonce")
     }
 
-    private fun dismissPairingNotification() {
+    /** Cancel the pairing notification (used after an in-app Approve/Reject). */
+    fun dismissPairingNotification() {
         val nm = getSystemService(NotificationManager::class.java) as NotificationManager
         nm.cancel(PAIRING_NOTIFICATION_ID)
     }

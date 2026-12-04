@@ -22,11 +22,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
@@ -35,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +65,7 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -94,10 +98,15 @@ class MainActivity : ComponentActivity() {
         if (requestCode == REQUEST_POST_NOTIFICATIONS &&
             (grantResults.isEmpty() || grantResults[0] != android.content.pm.PackageManager.PERMISSION_GRANTED)
         ) {
-            // Surface the consequence — pairing approval arrives via notification.
+            // No heads-up notification can appear without it, but pairing is not
+            // blocked: the pending request surfaces in-app (Approve/Reject card on
+            // the downloads screen). Re-granting later via
+            // Android Settings → Apps → Browser Bridge → Notifications restores
+            // the notification.
             android.util.Log.w(
                 "BrowserBridge",
-                "Notification permission denied — pairing approval prompts will not appear"
+                "Notification permission denied — pairing approval will appear in-app instead of as a notification. " +
+                    "Re-grant via Android Settings → Apps → Browser Bridge → Notifications to restore notifications."
             )
         }
     }
@@ -140,15 +149,22 @@ fun BridgeApp() {
     var message by remember { mutableStateOf("Initializing...") }
     var showLog by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf(JobFilter.ALL) }
+    // The bound service, kept in state so the UI can query pending pairings.
+    var pairingService by remember { mutableStateOf<ServerService?>(null) }
+    // A pairing nonce awaiting the user's decision (the in-app fallback when the
+    // POST_NOTIFICATIONS prompt was denied and no notification can appear).
+    var pendingPairingNonce by remember { mutableStateOf<String?>(null) }
 
     // Room-backed job state; recomposes the download list as jobs progress.
     val downloadManager = remember { DownloadManager.getInstance(context) }
     val downloadJobs by downloadManager.jobs.collectAsState(initial = emptyList())
 
     // Android 13+ requires a runtime grant for POST_NOTIFICATIONS. Without it the
-    // pairing approval notification never appears and pairing cannot complete.
-    // Ask on first launch; pairing still works if the user denies (they can approve
-    // from the in-app prompt once notification permission is granted later).
+    // pairing approval notification never appears. Pairing still works when it is
+    // denied: a pending approval surfaces in-app (Approve/Reject card on the
+    // downloads screen), so the user is never locked out. Re-granting the
+    // permission (Android Settings → Apps → Browser Bridge → Notifications)
+    // restores the heads-up notification.
     DisposableEffect(context) {
         val activity = context as? ComponentActivity
         if (activity != null &&
@@ -190,13 +206,16 @@ fun BridgeApp() {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
                 val binder = service as? ServerService.LocalBinder ?: return
                 val serviceInstance = binder.getService()
+                pairingService = serviceInstance
                 if (serviceInstance.isServerRunning()) {
                     isRunning = true
                     authToken = serviceInstance.getServer()?.authToken ?: ""
                     message = "Server running on 127.0.0.1:8765"
                 }
             }
-            override fun onServiceDisconnected(name: ComponentName?) {}
+            override fun onServiceDisconnected(name: ComponentName?) {
+                pairingService = null
+            }
         }
         context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
 
@@ -204,6 +223,18 @@ fun BridgeApp() {
             try {
                 context.unbindService(connection)
             } catch (_: Exception) {}
+        }
+    }
+
+    // Poll for a pairing that is awaiting the user's decision. This is the only
+    // approval channel when POST_NOTIFICATIONS was denied (no notification can
+    // appear), so a pending nonce surfaces as the in-app Approve/Reject card.
+    // Approving/rejecting stays an explicit user act — nothing auto-approves.
+    LaunchedEffect(pairingService) {
+        val service = pairingService ?: return@LaunchedEffect
+        while (true) {
+            pendingPairingNonce = service.getServer()?.pairingManager?.getPendingNonce()
+            delay(1500L)
         }
     }
 
@@ -234,6 +265,28 @@ fun BridgeApp() {
         } else {
             val visibleJobs = downloadJobs.filter { it.matchesFilter(filter) }
             Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+                pendingPairingNonce?.let { nonce ->
+                    PairingRequestCard(
+                        nonce = nonce,
+                        onApprove = {
+                            val server = pairingService?.getServer()
+                            val ok = server?.approvePairingNonce(nonce) ?: false
+                            pairingService?.dismissPairingNotification()
+                            pendingPairingNonce = null
+                            message = if (ok) {
+                                "Pairing approved — the extension can now connect."
+                            } else {
+                                "Pairing request expired. Open the extension and try pairing again."
+                            }
+                        },
+                        onReject = {
+                            pairingService?.getServer()?.rejectPairingNonce()
+                            pairingService?.dismissPairingNotification()
+                            pendingPairingNonce = null
+                            message = "Pairing request rejected."
+                        }
+                    )
+                }
                 TabRow(
                     modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 4.dp),
                     selectedTabIndex = JobFilter.entries.indexOf(filter)
@@ -271,6 +324,40 @@ fun BridgeApp() {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * In-app fallback for approving a pending pairing request: shown on the
+ * downloads screen while the server holds a nonce in PENDING_APPROVAL. It is
+ * the decision point when notification permission was denied (the approval
+ * notification can never appear) — but the user still decides explicitly, so
+ * /pair/init is never auto-approving.
+ */
+@Composable
+private fun PairingRequestCard(nonce: String, onApprove: () -> Unit, onReject: () -> Unit) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(text = "Pairing request", style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = "A browser is waiting to connect to this device. Approve it here — " +
+                    "or reject it and ask the browser to pair again.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onApprove) { Text("Approve") }
+                OutlinedButton(onClick = onReject) { Text("Reject") }
             }
         }
     }
