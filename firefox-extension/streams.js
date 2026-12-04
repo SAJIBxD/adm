@@ -2,10 +2,14 @@
 
 // ── Detected Streams page ─────────────────────────────────────────────────────────
 // Opened by the floating button (or the popup) for one browser tab. Lists the
-// HLS streams the extension detected for that tab, plus the quality renditions
-// Android's HlsAnalyzer found (from /status detectedStreams[].variants).
+// HLS videos the extension detected for that tab. The background script groups
+// related playlists (master + its child media playlists + audio/subtitle
+// renditions) into one entry per video; each entry shows aggregated quality
+// options and the available audio/subtitle tracks.
 // The quality section is informational; Android picks the best variant on download.
-// Each stream has a single "Download best quality" button that queues the job.
+// Each video entry has a single "Download best quality" button that queues the job.
+// Downloading the entry's primary URL (the master, when present) lets Android
+// choose the highest-bandwidth rendition.
 
 const streamList = document.getElementById('streamList');
 const pageSubtitle = document.getElementById('pageSubtitle');
@@ -176,8 +180,13 @@ function renderStreams(streams) {
     else if (stream.status === 'failed') meta.appendChild(buildPill('Analysis failed', 'bad'));
     else if (stream.status) meta.appendChild(buildPill(stream.status));
     if (stream.detectedAt) meta.appendChild(buildPill(fmtTime(stream.detectedAt)));
-    if (stream.audioTracks) meta.appendChild(buildPill(`${stream.audioTracks} audio`));
-    if (stream.subtitleTracks) meta.appendChild(buildPill(`${stream.subtitleTracks} subtitles`));
+    const audioCount = Array.isArray(stream.audioTracks) ? stream.audioTracks.length : 0;
+    const subCount = Array.isArray(stream.subtitleTracks) ? stream.subtitleTracks.length : 0;
+    if (audioCount) meta.appendChild(buildPill(`${audioCount} audio`));
+    if (subCount) meta.appendChild(buildPill(`${subCount} subtitles`));
+    if (stream.memberCount && stream.memberCount > 1) {
+      meta.appendChild(buildPill(`${stream.memberCount} playlists grouped`, 'ok'));
+    }
     info.appendChild(meta);
     head.appendChild(info);
     card.appendChild(head);
@@ -208,6 +217,31 @@ function renderStreams(streams) {
       card.appendChild(note);
     }
 
+    // Audio + subtitle renditions (from the master's EXT-X-MEDIA tracks)
+    const renderTrackList = (title, tracks, defaultName) => {
+      if (!tracks.length) return;
+      const section = document.createElement('div');
+      section.className = 'variants';
+      const label = document.createElement('div');
+      label.className = 'variants-label';
+      label.textContent = title;
+      section.appendChild(label);
+      for (const t of tracks) {
+        const row = document.createElement('div');
+        row.className = 'variant-row';
+        const nameEl = document.createElement('div');
+        nameEl.className = 'variant-label';
+        nameEl.textContent = (t.name || defaultName) +
+          (t.language ? ` (${t.language})` : '') +
+          (t.default ? ' · default' : '');
+        row.appendChild(nameEl);
+        section.appendChild(row);
+      }
+      card.appendChild(section);
+    };
+    renderTrackList('Audio tracks', Array.isArray(stream.audioTracks) ? stream.audioTracks : [], 'Audio');
+    renderTrackList('Subtitles', Array.isArray(stream.subtitleTracks) ? stream.subtitleTracks : [], 'Subtitles');
+
     // Default download (whole stream / highest quality)
     const row = document.createElement('div');
     row.className = 'default-download-row';
@@ -221,7 +255,10 @@ function renderStreams(streams) {
 // ── Load + polling ────────────────────────────────────────────────────────────
 
 function needsPolling(streams) {
-  return (streams || []).some(s => s.status === 'analyzing' || (s.status !== 'failed' && (!s.variants || s.variants.length === 0)));
+  // Keep polling while any video entry is still analyzing. A grouped entry
+  // whose manifest relationships are all resolved (or whose members all
+  // failed) needs no further polls.
+  return (streams || []).some(s => s.status === 'analyzing');
 }
 
 async function refresh() {
@@ -234,8 +271,8 @@ async function refresh() {
   const streams = resp.body.streams || [];
   renderStreams(streams);
   pageSubtitle.textContent = streams.length > 0
-    ? `${streams.length} stream${streams.length === 1 ? '' : 's'} detected for this tab`
-    : 'No streams yet';
+    ? `${streams.length} video${streams.length === 1 ? '' : 's'} detected for this tab`
+    : 'No videos yet';
 
   if (!needsPolling(streams)) {
     stopPolling();

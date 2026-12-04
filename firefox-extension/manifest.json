@@ -28,7 +28,7 @@
     }
   },
   "background": {
-    "scripts": ["background.js"],
+    "scripts": ["grouping.js", "background.js"],
     "persistent": true
   },
   "content_scripts": [

@@ -324,7 +324,16 @@ async function reportHlsUrl(url, payloadExtras) {
 
   console.log('[HLS Bridge] Analyze result:', JSON.stringify(result.body));
   showDetectionNotification(url, result.body?.status || 'analyzing');
-  displayedStreams.push({ url, ts: Date.now(), tabId: payloadExtras.tabId });
+  groupedCountCache.clear(); // a new detection changes the grouped count
+  // One entry per URL: a playlist captured from multiple sources (webRequest
+  // + content-script fetch/XHR) must not appear as duplicate detections.
+  const existing = displayedStreams.find(s => s.url === url);
+  if (existing) {
+    existing.ts = Date.now();
+    if (existing.tabId == null && payloadExtras.tabId != null) existing.tabId = payloadExtras.tabId;
+  } else {
+    displayedStreams.push({ url, ts: Date.now(), tabId: payloadExtras.tabId });
+  }
   while (displayedStreams.length > 0 && Date.now() - displayedStreams[0].ts > STREAM_DISPLAY_TTL_MS) {
     displayedStreams.shift();
   }
@@ -343,19 +352,103 @@ function streamsForTab(tabId) {
 }
 
 /**
- * Push the current stream count to a tab's content script so the floating
- * button can show its badge. Entries with tabId -1 (webRequest could not
- * attribute a subframe) are not counted per-tab; the content script falls
- * back to a page-level detection when its own capture sees a playlist.
+ * Per-stream entries for a tab, merging Android's /status detections (the
+ * source of quality/track metadata) with the locally captured URLs (so
+ * detection still shows up while the bridge is unreachable). Shared by
+ * get_tab_streams and the badge count.
+ * @returns {Promise<{out: object[], bridgeOk: boolean}>}
+ */
+async function collectTabStreamEntries(tabId, pageUrl) {
+  const local = streamsForTab(tabId).map(s => ({ url: s.url, ts: s.ts }));
+  const localUrls = new Set(local.map(s => s.url));
+  // Android persists detections in Room; the extension's local TTL is only
+  // 60 s. Also match Android streams by the page URL (fragment-insensitive)
+  // so they stay listed on the streams page past that window.
+  const samePage = (a, b) => a && b &&
+    a.replace(/#.*$/, '') === b.replace(/#.*$/, '');
+  let r = { ok: false };
+  try { r = await getFromBridge('/status'); } catch (_) { /* bridge error */ }
+  const out = [];
+  const seen = new Set();
+  const detected = (r.ok && r.body && Array.isArray(r.body.detectedStreams)) ? r.body.detectedStreams : [];
+  for (const s of detected) {
+    if (!s || typeof s.url !== 'string') continue;
+    const streamPage = s.pageUrl || '';
+    if (!localUrls.has(s.url) && !samePage(streamPage, pageUrl)) continue;
+    if (seen.has(s.url)) continue;
+    seen.add(s.url);
+    out.push({
+      url: s.url,
+      pageUrl: streamPage,
+      status: s.status || 'analyzing',
+      error: s.error || null,
+      detectedAt: s.detectedAt || (local.find(l => l.url === s.url) || {}).ts || 0,
+      variants: Array.isArray(s.variants) ? s.variants.map(v => ({
+        url: v.url || '',
+        bandwidth: v.bandwidth || 0,
+        resolution: v.resolution || '',
+        averageBandwidth: v.averageBandwidth || 0,
+      })) : [],
+      // Full track arrays — the extension needs rendition URLs to
+      // relate captured audio/subtitle playlists back to the master.
+      audioTracks: Array.isArray(s.audioTracks) ? s.audioTracks.map(a => ({
+        name: a.name || '',
+        language: a.language || '',
+        default: !!a.default,
+        url: a.url || '',
+      })) : [],
+      subtitleTracks: Array.isArray(s.subtitleTracks) ? s.subtitleTracks.map(t => ({
+        name: t.name || '',
+        language: t.language || '',
+        default: !!t.default,
+        url: t.url || '',
+      })) : [],
+    });
+  }
+  // Local detections Android hasn't analyzed yet (or unreachable bridge):
+  // still list them so the user can download immediately.
+  for (const l of local) {
+    if (seen.has(l.url)) continue;
+    seen.add(l.url);
+    out.push({ url: l.url, pageUrl: '', status: r.ok ? 'analyzing' : 'unknown',
+               error: null, detectedAt: l.ts, variants: [],
+               audioTracks: [], subtitleTracks: [] });
+  }
+  return { out, bridgeOk: r.ok };
+}
+
+/** Number of grouped video entries for a tab — the same data the streams page renders. */
+const groupedCountCache = new Map(); // "tabId|pageUrl" → { ts, count }
+const GROUPED_COUNT_TTL_MS = 3000;
+function tabGroupedCount(tabId, pageUrl) {
+  const key = `${tabId}|${pageUrl || ''}`;
+  const cached = groupedCountCache.get(key);
+  if (cached && Date.now() - cached.ts < GROUPED_COUNT_TTL_MS) return Promise.resolve(cached.count);
+  return collectTabStreamEntries(tabId, pageUrl || '')
+    .then(({ out }) => {
+      const count = groupStreams(out).length;
+      groupedCountCache.set(key, { ts: Date.now(), count });
+      return count;
+    });
+}
+
+/**
+ * Push the current grouped stream count to a tab's content script so the
+ * floating button can show its badge. Counts video entries (master + its
+ * child media/audio/subtitle playlists grouped), not raw playlist URLs.
+ * Entries with tabId -1 (webRequest could not attribute a subframe) are
+ * not counted per-tab; the content script falls back to a page-level
+ * detection when its own capture sees a playlist.
  */
 function notifyTabStreamCount(tabId) {
   if (tabId == null || tabId < 0 || typeof chrome.tabs?.sendMessage !== 'function') return;
-  const count = streamsForTab(tabId).length;
-  try {
-    chrome.tabs.sendMessage(tabId, { type: 'stream_count', count }, () => {
-      if (chrome.runtime.lastError) { /* tab closed or no content script */ }
-    });
-  } catch (_) {}
+  tabGroupedCount(tabId).catch(() => streamsForTab(tabId).length).then(count => {
+    try {
+      chrome.tabs.sendMessage(tabId, { type: 'stream_count', count }, () => {
+        if (chrome.runtime.lastError) { /* tab closed or no content script */ }
+      });
+    } catch (_) {}
+  });
 }
 
 /**
@@ -699,8 +792,12 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
 
     if (request.type === 'get_tab_stream_count') {
       const tabId = (sender.tab && sender.tab.id != null) ? sender.tab.id : request.tabId;
-      wrapSend({ ok: true, body: { count: streamsForTab(tabId).length } });
-      return true;
+      const pageUrl = (sender.tab && (sender.tab.url || sender.tab.pendingUrl)) || '';
+      // Badge shows grouped video entries, not raw playlist URLs — the same
+      // data the streams page renders (master + its renditions = one video).
+      tabGroupedCount(tabId, pageUrl).catch(() => streamsForTab(tabId).length)
+        .then(count => wrapSend({ ok: true, body: { count } }));
+      return true; // async
     }
 
     if (request.type === 'hls_urls_captured') {
@@ -775,58 +872,16 @@ if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage)
     // ── Dedicated streams page: streams + quality variants for one tab ──────────
     // The extension only records URLs; quality metadata (renditions, bandwidth,
     // resolution) lives in Android's /status `detectedStreams[].variants`.
-    // Correlate by URL and fall back gracefully when Android is unreachable.
+    // Related playlists (master + child media + audio/subtitle renditions) are
+    // grouped into one entry per video before being sent to the page.
     if (request.type === 'get_tab_streams') {
       const tabId = request.tabId != null ? request.tabId : (sender.tab && sender.tab.id);
       const pageUrl = request.pageUrl || '';
-      const local = streamsForTab(tabId).map(s => ({ url: s.url, ts: s.ts }));
-      const localUrls = new Set(local.map(s => s.url));
-      // Android persists detections in Room; the extension's local TTL is only
-      // 60 s. Also match Android streams by the page URL (fragment-insensitive)
-      // so they stay listed on the streams page past that window.
-      const samePage = (a, b) => a && b &&
-        a.replace(/#.*$/, '') === b.replace(/#.*$/, '');
-      getFromBridge('/status').then(r => {
-        const out = [];
-        const seen = new Set();
-        const detected = (r.ok && r.body && Array.isArray(r.body.detectedStreams)) ? r.body.detectedStreams : [];
-        for (const s of detected) {
-          if (!s || typeof s.url !== 'string') continue;
-          const streamPage = s.pageUrl || '';
-          if (!localUrls.has(s.url) && !samePage(streamPage, pageUrl)) continue;
-          if (seen.has(s.url)) continue;
-          seen.add(s.url);
-          out.push({
-            url: s.url,
-            pageUrl: streamPage,
-            status: s.status || 'analyzing',
-            error: s.error || null,
-            detectedAt: s.detectedAt || (local.find(l => l.url === s.url) || {}).ts || 0,
-            variants: Array.isArray(s.variants) ? s.variants.map(v => ({
-              url: v.url || '',
-              bandwidth: v.bandwidth || 0,
-              resolution: v.resolution || '',
-              averageBandwidth: v.averageBandwidth || 0,
-            })) : [],
-            audioTracks: Array.isArray(s.audioTracks) ? s.audioTracks.length : 0,
-            subtitleTracks: Array.isArray(s.subtitleTracks) ? s.subtitleTracks.length : 0,
-          });
-        }
-        // Local detections Android hasn't analyzed yet (or unreachable bridge):
-        // still list them so the user can download immediately.
-        for (const l of local) {
-          if (seen.has(l.url)) continue;
-          seen.add(l.url);
-          out.push({ url: l.url, pageUrl: '', status: r.ok ? 'analyzing' : 'unknown',
-                     error: null, detectedAt: l.ts, variants: [],
-                     audioTracks: 0, subtitleTracks: 0 });
-        }
-        wrapSend({ ok: true, body: { streams: out, tabId } });
+      collectTabStreamEntries(tabId, pageUrl).then(({ out, bridgeOk }) => {
+        wrapSend({ ok: true, body: { streams: groupStreams(out), tabId } });
       }).catch(err => {
         wrapSend({ ok: true, body: {
-          streams: local.map(l => ({ url: l.url, pageUrl: '', status: 'unknown', error: null,
-                                     detectedAt: l.ts, variants: [], audioTracks: 0, subtitleTracks: 0 })),
-          tabId, error: err.message,
+          streams: groupStreams([]), tabId, error: err.message,
         } });
       });
       return true;
